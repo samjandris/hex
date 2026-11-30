@@ -226,6 +226,7 @@ final class KeyboardParakeetDownload {
     }
 
     func startIfWanted() {
+        guard !ChatGPTSettings.selected else { return }
         let settings = KeyboardParakeetSettings()
         guard settings.isEnabled, KeyboardParakeetSettings.fits(), !isDownloaded, task == nil else {
             return
@@ -655,7 +656,7 @@ struct SpeechModelHomeCard: View {
         TimelineView(.periodic(from: .now, by: 2)) { _ in
             let settings = KeyboardParakeetSettings()
             if Self.shows(
-                enabled: settings.isEnabled,
+                enabled: settings.isEnabled && !ChatGPTSettings.selected,
                 fits: KeyboardParakeetSettings.fits(),
                 hold: download.hold,
                 dismissed: dismissed,

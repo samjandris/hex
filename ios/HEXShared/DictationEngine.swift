@@ -5,6 +5,7 @@ import Foundation
 nonisolated enum DictationEngine: Equatable, Sendable {
     /// Launch hasn't resolved the engine yet.
     case undecided
+    case chatGPT
     /// iOS 26+ `SpeechAnalyzer` (`SpeechTranscriber` or `DictationTranscriber`).
     case appleSpeech
     /// Pre-iOS 26 on-device `SFSpeechRecognizer` (model managed by iOS, never downloaded by Hex).
@@ -16,6 +17,7 @@ nonisolated enum DictationEngine: Equatable, Sendable {
 
     var displayName: String {
         switch self {
+        case .chatGPT: "ChatGPT"
         case .undecided: "Local speech"
         case .appleSpeech, .onDeviceRecognizer: "Apple Speech"
         case .parakeetV2: "Parakeet V2"
@@ -30,7 +32,7 @@ nonisolated enum DictationEngine: Equatable, Sendable {
     /// Whether getting this engine ready downloads a model in Hex (not `SFSpeechRecognizer`,
     /// whose model iOS keeps).
     var downloads: Bool {
-        self != .onDeviceRecognizer
+        self != .onDeviceRecognizer && self != .chatGPT
     }
 
     /// Whether the keyboard's own speech preparation simply follows Hex's app engine: Apple
@@ -40,6 +42,7 @@ nonisolated enum DictationEngine: Equatable, Sendable {
     /// too: they never go to Hex).
     func keyboardSpeechFollowsApp(keyboardNeedsHex: Bool) -> Bool {
         switch self {
+        case .chatGPT: true
         case .appleSpeech, .onDeviceRecognizer:
             !keyboardNeedsHex
         case .undecided, .parakeetV2, .parakeetUltra:

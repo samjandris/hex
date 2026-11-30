@@ -288,9 +288,12 @@ nonisolated struct DictationPipeline: Sendable {
     func run(
         _ spoken: String,
         translationSource: Locale.Language? = nil,
+        chatGPT: Bool = false,
         cleanupOverride: ((String) async -> String?)? = nil,
         refine: ((String) async -> String)? = nil
     ) async -> Stages {
+        let spoken = chatGPT && style != .verbatim && CleanupTaggerSettings().isEnabled
+            ? await ChatGPTDictation.clean(spoken) : spoken
         let translation = DictationTranslationSettings()
         let romanizesHindi = hinglish && HinglishSettings.isHindi(language)
         let romanizesGreek = greeklish && GreeklishSettings.isGreek(language)
@@ -324,7 +327,9 @@ nonisolated struct DictationPipeline: Sendable {
         let spelled = SoundAlikeSpelling.apply(vocabulary, to: VocabularySpelling.apply(vocabulary, to: fixed), language: language)
         let protectedTerms = DictationCorrections.recognitionHints(vocabulary: vocabulary, corrections: corrections)
         let tagged: String
-        if let cleanupOverride,
+        if chatGPT {
+            tagged = spelled
+        } else if let cleanupOverride,
            style != .verbatim,
            !spelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            SpeechLanguagePicker.isEnglish(language),

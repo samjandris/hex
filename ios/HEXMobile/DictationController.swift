@@ -434,6 +434,10 @@ final class DictationController {
         followedKeyboardLanguage = languageSettings.keyboardDictationLanguage()
         languageNotice = nil
         languageOffer = nil
+        prepareAfterSpeechModelChange()
+    }
+
+    func prepareAfterSpeechModelChange() {
         switch phase {
         case .recording, .transcribing, .requestingPermission:
             pendingLanguagePreparation = true
@@ -798,13 +802,23 @@ final class DictationController {
         let captureGeneration = jobGeneration
         transcriptionTask?.cancel()
         transcriptionTask = nil
+        let recordingTranscriber = transcriber
+        if recordingTranscriber.engine == .chatGPT {
+            do { _ = try ChatGPTAccount.session() } catch {
+                let message = UserFacingError.message(for: error, context: .transcription)
+                setKeyboardMessage(keyboardJobID != nil ? message : nil)
+                transition(capture: .failed(message: TimedMessage(text: message, at: now()), retryableWithModelReady: true))
+                publishKeyboardSnapshot()
+                return
+            }
+        }
         let effectiveStyle = styleOverride ?? style
-        let usesCleanup = cleanupSettings.isEnabled
-        let usesCleanupV2 = cleanupV2Settings.isEnabled && cleanupV2.isAvailable
+        let usesCleanup = recordingTranscriber.engine != .chatGPT && cleanupSettings.isEnabled
+        let usesCleanupV2 = recordingTranscriber.engine != .chatGPT && cleanupV2Settings.isEnabled && cleanupV2.isAvailable
         let language = transcriptionLanguageID
         if usesCleanupV2 && effectiveStyle != .verbatim && SpeechLanguagePicker.isEnglish(language) {
             cleanupV2.prepare()
-        } else {
+        } else if recordingTranscriber.engine != .chatGPT {
             CleanupTagger.prepareIfEnabled(style: effectiveStyle, language: language)
         }
         let preferences = DictationPipeline.Preferences.current(
@@ -862,6 +876,7 @@ final class DictationController {
                 let startedAt = now()
                 let session = ActiveCaptureSession(
                     generation: captureGeneration,
+                    transcriber: recordingTranscriber,
                     capture: activeAudio,
                     startedAt: startedAt,
                     keyboardJobID: keyboardJobID,
@@ -931,7 +946,7 @@ final class DictationController {
         restoreAudioAfterCapture()
         publishKeyboardSnapshot()
 
-        let activeTranscriber = transcriber
+        let activeTranscriber = session.transcriber
         // A keyboard's dictation finishes with Hex in the background, and in One shot nothing
         // keeps Hex running once the microphone closes: iOS would suspend it mid-transcription
         // and the text would never reach the keyboard.
@@ -960,6 +975,7 @@ final class DictationController {
                 )
                 let stages = await pipeline.run(
                     rawText,
+                    chatGPT: activeTranscriber.engine == .chatGPT,
                     cleanupOverride: session.usesCleanupV2 ? { spelled in
                         await self.cleanupV2.clean(
                             spelled,

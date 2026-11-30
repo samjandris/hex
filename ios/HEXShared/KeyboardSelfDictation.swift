@@ -75,7 +75,7 @@ nonisolated struct KeyboardSelfDictation {
             return handed.reason
         }
         let languages = LanguageSettings(defaults: defaults)
-        if languages.keyboardNeedsHex(now: now) {
+        if defaults?.bool(forKey: ChatGPTSettings.selectionKey) != true, languages.keyboardNeedsHex(now: now) {
             return languages.keyboardLanguageUnavailable ? .languageUnavailable : .speechModel
         }
         if !hasMemoryToStart || Self.simulatesShortMemory(defaults) {
