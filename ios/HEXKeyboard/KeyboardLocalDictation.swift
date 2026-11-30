@@ -15,6 +15,7 @@ final class KeyboardLocalDictation {
     /// keyboard, `KeyboardHeldDictation`) and the field it was started in.
     private final class Job {
         let id: String
+        let chatGPT = ChatGPTSettings.selected
         let document: UUID?
         var preferences: DictationPipeline.Preferences
         var interrupted = false
@@ -550,6 +551,12 @@ final class KeyboardLocalDictation {
             corrections: corrections()
         )
         let job = Job(id: jobID, document: currentDocument(), preferences: preferences)
+        if job.chatGPT {
+            do { _ = try ChatGPTAccount.session() } catch {
+                fail(UserFacingError.message(for: error, context: .transcription))
+                return nil
+            }
+        }
         let timeline = CaptureTimeline(
             pressedAt: min(pressedAt ?? requestedTime, requestedTime),
             requestedAt: requestedTime
@@ -694,7 +701,7 @@ final class KeyboardLocalDictation {
                 do {
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent("keyboard-\(jobID).wav")
                     let pcmFile = try KeyboardPCMFile(url: url, sampleRate: sampleRate)
-                    let live = KeyboardLiveDictation.start(sampleRate: sampleRate, text: liveText)
+                    let live = state.job.chatGPT ? nil : KeyboardLiveDictation.start(sampleRate: sampleRate, text: liveText)
                     state.resources = .awaitingFirstAudio(
                         sink: AudioSink(pcmFile: pcmFile, live: live),
                         timeline: timeline
@@ -852,7 +859,7 @@ final class KeyboardLocalDictation {
             fail(UserFacingError.Context.microphone.fallback, detail: "Could not create audio file: \(Self.describe(error))")
             return nil
         }
-        sink.live = KeyboardLiveDictation.start(sampleRate: old.sampleRate, text: liveText)
+        sink.live = session.job?.chatGPT == true ? nil : KeyboardLiveDictation.start(sampleRate: old.sampleRate, text: liveText)
         let restartedAt = Date().timeIntervalSince1970
         KeyboardProbeLog.shared.write("sent after \(String(format: "%.1f", restartedAt - startedAt)) s, frames=\(frames): a new dictation from the next chunk \(KeyboardProbeLog.memory())")
         return restartedAt
@@ -946,10 +953,10 @@ final class KeyboardLocalDictation {
             }
             do {
                 let (heard, language, _) = try await KeyboardTranscription.transcribe(
-                    record.url, hints: preferences.recognitionHints, audioSeconds: record.seconds
+                    record.url, hints: preferences.recognitionHints, audioSeconds: record.seconds, chatGPT: record.chatGPT == true
                 )
                 let steps = await DictationPipeline(preferences: preferences, language: language.identifier)
-                    .run(heard, translationSource: language.locale.language)
+                    .run(heard, translationSource: language.locale.language, chatGPT: record.chatGPT == true)
                 guard !steps.formatted.isEmpty else { return }
                 Self.hold(
                     resultID: UUID().uuidString,
@@ -1015,7 +1022,8 @@ final class KeyboardLocalDictation {
             document: job.document,
             seconds: recording.seconds,
             cutShort: job.stoppedAfter != nil,
-            at: Date().timeIntervalSince1970
+            at: Date().timeIntervalSince1970,
+            chatGPT: job.chatGPT
         ).save()
     }
 
@@ -1061,13 +1069,13 @@ final class KeyboardLocalDictation {
             defer { Self.transcribingJobs.remove(job.id) }
             let started = Date()
             do {
-                let (heard, language, engine) = try await KeyboardTranscription.transcribe(url, hints: hints, audioSeconds: seconds)
+                let (heard, language, engine) = try await KeyboardTranscription.transcribe(url, hints: hints, audioSeconds: seconds, chatGPT: job.chatGPT)
                 // A recording left for the next keyboard stays until its text is held.
                 if !job.interrupted { try? FileManager.default.removeItem(at: url) }
                 let locale = language.identifier
                 // The app's steps (but Apple Intelligence's cleanup), snapshotted at capture start.
                 let pipeline = DictationPipeline(preferences: preferences, language: locale)
-                let steps = await pipeline.run(heard, translationSource: language.locale.language)
+                let steps = await pipeline.run(heard, translationSource: language.locale.language, chatGPT: job.chatGPT)
                 let translated = steps.translated
                 let text = steps.formatted
                 KeyboardProbeLog.shared.write("transcribed in \(String(format: "%.2f", Date().timeIntervalSince(started))) s: \(text.count) chars \(KeyboardProbeLog.memory())")

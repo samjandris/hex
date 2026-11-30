@@ -417,7 +417,14 @@ private nonisolated final class FootprintPeak: @unchecked Sendable {
 /// recognition exactly as before (`KeyboardSpeech`). Returns the engine's name with the text.
 @available(iOS 26.0, *)
 enum KeyboardTranscription {
-    static func transcribe(_ url: URL, hints: [String], audioSeconds: Double) async throws -> (String, SpeechLanguage, String) {
+    static func transcribe(_ url: URL, hints: [String], audioSeconds: Double, chatGPT: Bool) async throws -> (String, SpeechLanguage, String) {
+        if chatGPT {
+            let text = try await ChatGPTDictation.transcribe(url)
+            let locale = LanguageSettings().wantedDictationLanguage().map { Locale(identifier: $0) } ?? .current
+            let language = SpeechLanguage(locale: locale, module: .dictation)
+            noteLanguage(language)
+            return (text, language, "ChatGPT")
+        }
         if let parakeet = await KeyboardParakeet.shared.transcribe(url, audioSeconds: audioSeconds) {
             noteLanguage(parakeet.language)
             return (parakeet.text, parakeet.language, parakeet.engine)

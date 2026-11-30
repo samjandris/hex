@@ -111,6 +111,7 @@ extension DictationController {
     @MainActor
     struct ActiveCaptureSession {
         let generation: UInt64
+        let transcriber: any LocalTranscribing
         let capture: any ActiveAudioCapture
         let startedAt: TimeInterval
         let keyboardJobID: String?

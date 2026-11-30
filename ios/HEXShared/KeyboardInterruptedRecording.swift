@@ -16,6 +16,7 @@ nonisolated struct KeyboardInterruptedRecording: Codable, Equatable, Sendable {
     /// Whether the keyboard closed while it recorded, rather than while its text was worked out.
     let cutShort: Bool
     let at: TimeInterval
+    var chatGPT: Bool? = nil
 
     /// How long a later keyboard still transcribes a recording an earlier one left; after
     /// that it is deleted unheard.

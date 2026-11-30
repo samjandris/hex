@@ -8,6 +8,11 @@ extension DictationController {
     /// itself, or it would end the same way at every launch: from iOS 26 Apple Speech takes
     /// over where it has the language, before it the on-device recognizer always does.
     func prepareAtLaunch(hasCachedModel: Bool) {
+        if ChatGPTSettings.selected {
+            engine = .chatGPT
+            prepareModel()
+            return
+        }
         let parakeetLoads = ParakeetLoadGuard()
         parakeetLoads.noteLaunch()
         let parakeetInterrupted = parakeetLoads.lastLoadWasInterrupted
@@ -153,7 +158,7 @@ extension DictationController {
         let hexModel: KeyboardParakeetPlan.Model? = switch engine {
         case .parakeetV2: .parakeetV2
         case .parakeetUltra: .parakeetUltra
-        case .undecided, .appleSpeech, .onDeviceRecognizer: nil
+        case .undecided, .appleSpeech, .onDeviceRecognizer, .chatGPT: nil
         }
         guard let removed = SpeechModelChoice.unpicked(
             picked: .current,
@@ -248,6 +253,7 @@ extension DictationController {
     }
 
     static func defaultTranscriber() async -> any LocalTranscribing {
+        if ChatGPTSettings.selected { return ChatGPTTranscriber() }
         // Settings › Dictation › Model: Multilingual, for its languages once it's downloaded and
         // compiled; until then (and off) the engine Hex uses without it.
         if let language = ParakeetUltraTranscriber.chosenLanguage(),

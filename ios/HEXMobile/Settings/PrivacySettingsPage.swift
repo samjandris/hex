@@ -14,7 +14,7 @@ struct PrivacySettingsPage: View {
             HStack(spacing: 7) {
                 Image(systemName: "lock.fill")
                     .font(.caption.weight(.medium))
-                Text("Everything stays on this iPhone")
+                Text("Typing data stays on this iPhone. ChatGPT dictation sends recordings and optional cleanup text to ChatGPT.")
                     .font(.subheadline)
             }
             .foregroundStyle(HexTheme.textMuted)
@@ -81,7 +81,7 @@ struct PrivacySettingsPage: View {
             // What Send feedback sends, and when (FeedbackForm; the website's policy says the same).
             if Feedback.isAvailable {
                 SettingsSectionHeader(title: "Feedback")
-                Text("Hex sends nothing unless you tap Send in Send feedback. The form lists exactly what goes with it. Your dictations, what you type and what Hex learned are never included.")
+                Text("Hex sends a feedback report only when you tap Send. The form lists exactly what goes with it. Your dictations, what you type and what Hex learned are never included.")
                     .font(.footnote)
                     .foregroundStyle(HexTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
