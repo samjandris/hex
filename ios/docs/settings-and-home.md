@@ -186,7 +186,7 @@ Send feedback (row)
   it, make a new key and revoke the old one in Bellhop › Settings › Report keys, change the
   xcconfig (or set the override), and ship a build: builds with the old key then say feedback
   is unavailable. Each send that works logs `feedback sent as #<number>` (subsystem
-  `anomaly.hex.mobile`, category `feedback`).
+  `com.samjandris.hex.mobile`, category `feedback`).
 - **Simulator proof** (debug builds only): `--feedback-log-request` writes each request
   (headers without the key, the payload, each picture's bytes and pixel size) and each answer
   to Documents/feedback-requests; `--feedback-key <key>` and `--feedback-endpoint <url>`

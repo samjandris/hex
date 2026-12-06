@@ -199,7 +199,7 @@ What the simulator proves and what only a physical iPhone can.
   Group without Full Access; whether an iPhone's does is unverified, which is
   why the keyboard mounts the full keyboard without Full Access whatever was
   chosen. Full Access in a simulator: a `kTCCServiceKeyboardNetwork` row for
-  the containing app (`anomaly.hex.mobile`, auth 2) in the shut-down
+  the containing app (`com.samjandris.hex.mobile`, auth 2) in the shut-down
   simulator's `data/Library/TCC/TCC.db`. Unverified on a physical iPhone.
 - **First run:** Reading Full Access from the keyboard on page 3, the
   keyboard-switch signal behind "Full Access looks off"

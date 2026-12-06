@@ -141,7 +141,7 @@ private final class RecorderCaptureAdapter: NSObject, ActiveAudioCapture, AVAudi
 
 @MainActor
 final class SystemAudioManager: AudioManaging {
-    private static let log = Logger(subsystem: "anomaly.hex.mobile", category: "audio")
+    private static let log = Logger(subsystem: "com.samjandris.hex.mobile", category: "audio")
     private let session: any AudioSessionControlling
     private let voiceIsolation: VoiceIsolationSettings
     private var engine = AVAudioEngine()

@@ -51,3 +51,10 @@ transcribing locally.
 
 Settings › Dictation › Model has a ChatGPT entry with its own sign-in. ChatGPT
 transcribes, and "Clean up what I say" decides whether ChatGPT also cleans up.
+
+The fork signs Hex Mobile with Sam's team (`582X6VKHT4`) as
+`com.samjandris.hex.mobile`, with its keyboard, widgets, and App Group
+`group.com.samjandris.hex.mobile`, so it installs beside the App Store Hex.
+Send feedback is off because its key files reports into Hex's own Bellhop
+workspace. When an upstream merge adds a new `anomaly.hex.mobile` string under
+`ios/` or in `scripts/audit-ios-privacy.py`, rename it the same way.
