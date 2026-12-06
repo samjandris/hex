@@ -183,7 +183,10 @@ login/logout lifecycle. Systemd restarts a crashed Hex (`Restart=on-failure`)
 without a window; after **Update**, the restarted Hex reopens the window.
 There is one Hex per user: a launch from another desktop session restarts the
 supervised unit in the new session, and refuses to take over an unsupervised
-one (quit it first).
+one (quit it first). An unsupervised Hex (no unit, as in a Flatpak) quits like
+`hex quit` when its running display connection breaks (logout, compositor
+exit), so the next session's launch starts it fresh; a display, GPU, or window
+that fails to open still leaves dictation running without the window.
 
 The socket is owner-only in Hex's data directory, with same-user peer
 credentials, versioned bounded frames, bounded queues, and I/O deadlines. It is
@@ -334,10 +337,9 @@ so a package from the dev channel learns of the next stable release only.
 
 ### AUR
 
-From the next release on, the AUR package `hex-bin` installs `/usr/bin/hex`,
-the desktop entry, and the systemd user unit `hex.service`, from the same
-release executable, for `x86_64` and `aarch64`. It is not on the AUR yet. With
-an AUR helper:
+The AUR package `hex-bin` installs `/usr/bin/hex`, the desktop entry, and the
+systemd user unit `hex.service` from the release executable for `x86_64` and
+`aarch64`. With an AUR helper:
 
 ```sh
 yay -S hex-bin
@@ -460,6 +462,18 @@ default) helps only part of the way:
   system default.
 
 To avoid the switch entirely, use the recommended setup above.
+
+With **Labs › AirPods direct microphone** on (`labs.airpods_direct_capture`,
+off by default), Hex captures wideband 16 kHz speech directly from paired Apple
+AirPods over Bluetooth L2CAP/DoAP without opening the hands-free `bluez_input.*`
+source, so stereo A2DP playback stays untouched while dictating. Between
+dictations the L2CAP channels stay armed with microphone streaming off, keeping
+AirPods stem media and noise-control gestures intact and capturing pre-press
+words from AirPods' hardware ring buffer on shortcut press. **System default**
+uses connected AirPods unless an external USB or FireWire microphone is the
+system default, and General › **Microphone** also lists `<Name> (AirPods Direct)`
+for explicit selection. Turning the lab off closes every socket and background
+worker immediately.
 
 ## Shortcuts
 
@@ -588,7 +602,8 @@ stop finishes. A shortcut press also finishes a recording a command started.
 In **Tap** mode, a **Cancel** shortcut (Escape by default) throws away the
 recording: nothing is pasted or saved, and dictations already transcribing
 still finish. On X11, Hex grabs that key only while a recording runs, so it
-works normally everywhere else. On Wayland a desktop shortcut would hold the
+works normally everywhere else; a modified Escape such as Ctrl+Escape grabs
+only that chord, so plain Escape still reaches the focused app. On Wayland a desktop shortcut would hold the
 key all the time, so Hex binds nothing; bind `hex dictation cancel` to a key in
 your desktop's keyboard shortcuts instead. `hex dictation cancel` works in any
 mode. In the Hold modes there is no cancel: every dictation finishes and pastes.

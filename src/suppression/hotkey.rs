@@ -19,6 +19,8 @@ pub enum HotkeyAction {
     /// Labs › Model switch shortcut: swap the dictation model with the saved
     /// other one. It records nothing and ends no capture.
     ModelSwitch,
+    /// Labs › Meeting shortcut: start or stop recording a meeting.
+    Meeting,
 }
 
 impl HotkeyAction {
@@ -393,6 +395,11 @@ impl DictationHotkey {
         matches!(self.state, State::Locked)
     }
 
+    /// Recording while the trigger is physically held (`State::Recording`).
+    pub fn is_holding(&self) -> bool {
+        matches!(self.state, State::Recording { .. })
+    }
+
     /// Labs › Stop phrase: ends a hands-free capture as its finishing press
     /// does. No key is down when the words finish it, so the machine goes
     /// idle as the Caps Lock finish and a suspend leave it, rather than
@@ -503,6 +510,20 @@ impl DictationHotkey {
         }
         self.state = State::Locked;
         self.held.clear();
+        self.stale_keys_neutral_since = None;
+        self.chord_break_at = None;
+        self.cancel_confirm.started(std::time::Instant::now());
+        true
+    }
+
+    /// Transitions an actively held recording (`State::Recording`) into
+    /// hands-free `State::Locked` so releasing the key keeps recording.
+    /// Leaves `self.held` intact so the physical release is tracked normally.
+    pub fn lock_active(&mut self) -> bool {
+        if !matches!(self.state, State::Recording { .. }) {
+            return false;
+        }
+        self.state = State::Locked;
         self.stale_keys_neutral_since = None;
         self.chord_break_at = None;
         self.cancel_confirm.started(std::time::Instant::now());
@@ -749,7 +770,8 @@ impl DictationHotkey {
                 | HotkeyAction::CancelShortcut
                 | HotkeyAction::Discard(_),
             ) => self.cancel_confirm.ended(),
-            Some(HotkeyAction::PasteLast | HotkeyAction::ModelSwitch) | None => {}
+            Some(HotkeyAction::PasteLast | HotkeyAction::ModelSwitch | HotkeyAction::Meeting)
+            | None => {}
         }
         action
     }
@@ -873,6 +895,12 @@ impl DictationHotkey {
 
         if fresh_key_down
             && let Some(action) = paste_action(event, crate::app_settings::runtime_hotkeys())
+        {
+            self.state = State::Dirty;
+            return Some(action);
+        }
+        if fresh_key_down
+            && let Some(action) = meeting_action(event, crate::app_settings::runtime_hotkeys())
         {
             self.state = State::Dirty;
             return Some(action);
@@ -1119,7 +1147,9 @@ impl DictationHotkey {
                 if !(matches!(event, InputEvent::PhysicalKeyDown { .. }) && now < started_at)
                     && ((now.duration_since(started_at) < MINIMUM_HOLD_DURATION
                         && (chord_key_down
-                            || matches!(event, InputEvent::MouseDown)
+                            || (matches!(event, InputEvent::MouseDown)
+                                && !(crate::labs::liquid_glass_hud()
+                                    && crate::rune_hud::pointer_over_hud()))
                             || extra_modifiers))
                         // A held modifier-only shortcut plus any key is a
                         // chord at any time (Spaceman's Option-1 hides its

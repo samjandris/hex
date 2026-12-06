@@ -16,8 +16,8 @@ pub(super) fn tone(cue: Cue) -> crate::feedback::Tone {
 
 pub(super) fn view(s: &CapsuleState, cx: &mut Cx<CapsuleState>) -> El {
     s.reduced.set(cx.is_reduced_motion());
-    let p = Paint::new(cx.system_dark(), cx.env().scale);
-    let capsule = capsule(p, &s.surface, &s.live, cx);
+    let p = glass::paint(cx.system_dark(), cx.env().scale);
+    let capsule = capsule(p, s, cx);
     if s.backdrop {
         return el()
             .size(PANEL_W, PANEL_H)
@@ -51,13 +51,11 @@ pub(super) fn presence(surface: &Surface, rect: [f32; 4], reduced: bool) -> Tran
 /// buttons and the list are its `.hit()` boxes (and, on Windows, the open
 /// search's field, which has no tap there to feed it): a click anywhere else
 /// on it reaches the app beneath, and hover still comes from the pointer.
-pub(super) fn capsule(
-    p: Paint,
-    surface: &Surface,
-    live: &Animated,
-    cx: &mut Cx<CapsuleState>,
-) -> El {
+pub(super) fn capsule(p: Paint, s: &CapsuleState, cx: &mut Cx<CapsuleState>) -> El {
+    let surface = &s.surface;
+    let live = &s.live;
     let reduced = cx.is_reduced_motion() || surface.reduced;
+    let caret_on = s.caret_visible();
     if surface.reduced {
         cx.reduced_motion(true);
     }
@@ -106,7 +104,7 @@ pub(super) fn capsule(
         .dissolve();
     for shown in &surface.items {
         let transition = presence(surface, shown.rect, reduced);
-        content = content.child(item(p, surface, live, shown).transition(transition));
+        content = content.child(item(p, s, shown).transition(transition));
     }
     let clip = el()
         .key("clip")
@@ -122,7 +120,8 @@ pub(super) fn capsule(
         ..
     }) = &surface.pres
     {
-        root = root.child(list_view(p, list, typed, x, w, reduced));
+        let typed = s.search_edit(typed);
+        root = root.child(list_view(p, list, typed, caret_on, x, w, reduced));
     }
     if let Pres::Done(Done {
         always_popover: Some(config),
@@ -161,9 +160,14 @@ pub(super) fn shell(p: Paint, surface: &Surface, meter: &Meter) -> El {
         .absolute(x, y)
         .size(w, h)
         .radius(corner(h));
-    body = body.fill(k.c.bg_base);
-    for shadow in &k.elevation.overlay {
-        body = body.box_shadow(*shadow);
+    let glass = glass::on();
+    if glass {
+        body = glass::shell(body, glass::lift_for(h));
+    } else {
+        body = body.fill(k.c.bg_base);
+        for shadow in &k.elevation.overlay {
+            body = body.box_shadow(*shadow);
+        }
     }
     // The glow inside the edge while the shape morphs, stronger at the top.
     body = body.child(
@@ -181,8 +185,9 @@ pub(super) fn shell(p: Paint, surface: &Surface, meter: &Meter) -> El {
             .live_opacity(&meter.glow)
             .motion(surface.shell_motion),
     );
-    if k.dark {
-        // Dark, a hairline lit from above, as Scrawl's capsule has.
+    if k.dark && !glass {
+        // Dark, a hairline lit from above, as Scrawl's capsule has. Glass
+        // carries its own.
         body = body.child(rim(k, w, h, corner(h)).motion(surface.shell_motion));
     }
     body.opacity(if surface.shell_on { 1.0 } else { 0.0 })
@@ -200,7 +205,9 @@ pub(super) fn press(id: Id) -> impl Fn(&mut CapsuleState, &mut Tx) + 'static {
     move |s: &mut CapsuleState, tx: &mut Tx| s.click(id, tx)
 }
 
-pub(super) fn item(p: Paint, surface: &Surface, live: &Animated, shown: &Shown) -> El {
+pub(super) fn item(p: Paint, s: &CapsuleState, shown: &Shown) -> El {
+    let surface = &s.surface;
+    let live = &s.live;
     let c = &p.k.c;
     let id = shown.id;
     let base = placed(row().center(), shown).trace_name(id.trace_key());
@@ -225,6 +232,8 @@ pub(super) fn item(p: Paint, surface: &Surface, live: &Animated, shown: &Shown) 
                 .hit()
                 .on_press_tx(press(id))
         }
+        // Labs › Unified capture: the pen names the mode it draws in.
+        Id::Pen if surface.badge => badge::chip(p, base, shown),
         // The recording's toolbar: the pen, lit with the accent while
         // drawing. Later tools join it, before the divider.
         Id::Pen => {
@@ -548,27 +557,6 @@ pub(super) fn item(p: Paint, surface: &Surface, live: &Animated, shown: &Shown) 
                 .hit()
                 .on_press_tx(press(id)),
         ),
-        Id::Field => {
-            let empty = rune::TextEdit::default();
-            let typed = match &surface.pres {
-                Pres::Done(Done {
-                    open: Some((typed, _)),
-                    ..
-                }) => typed,
-                _ => &empty,
-            };
-            let text = field(p, base, typed);
-            // Windows takes the field's clicks in the overlay's input shape
-            // (Rune's native regions): without a hit box there, the window
-            // stays click-through over it and a click lands on the app in
-            // front. Elsewhere the tap feeds the field and a click is the
-            // app's, so its regions stay the buttons' and the list's.
-            if cfg!(target_os = "windows") {
-                text.hit()
-            } else {
-                text
-            }
-        }
         // Rows and popover actions live outside the capsule bar.
         Id::Row(_)
         | Id::QuickSend
@@ -641,22 +629,6 @@ pub(super) fn hint_width<S: AsRef<str>>(copy: &str, keys: &[S]) -> f32 {
 
 pub(super) fn key_parts<S: AsRef<str>>(keys: &[S]) -> Vec<String> {
     keys.iter().map(|key| key.as_ref().to_owned()).collect()
-}
-
-/// The open capsule's field: the kit's search field over the typed
-/// text. The capsule never takes key focus, so the field always reads as
-/// focused and Hex's tap feeds it ([`flow::Input::Type`]).
-pub(super) fn field(p: Paint, base: El, typed: &rune::TextEdit) -> El {
-    let mut edit = typed.clone();
-    edit.focused = true;
-    let input = TextInput::new(&edit)
-        .placeholder(tr("Send to…"))
-        .label(tr("Send to"))
-        .leading_icon(p.k.glyph.search)
-        .width(None)
-        .height(CHIP_H)
-        .build(p.k);
-    base.trace_name("field").child(input.grow(1.0))
 }
 
 /// The finished capsule's check, or its warning: its ink spans 12…20,

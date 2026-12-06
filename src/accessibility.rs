@@ -93,6 +93,35 @@ pub fn focused_window_title(pid: i32) -> Option<String> {
     copy_string(&window, c"AXTitle").filter(|title| !title.is_empty())
 }
 
+/// Sanitized document or file basenames attached to another process's focused
+/// element or window (`AXFilename`, `AXDocument`), with directory components
+/// stripped immediately so local folder paths never leave this reader.
+pub fn focused_document_names(pid: i32) -> Vec<String> {
+    let Some(application) = foreign_application(pid) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for attribute in [c"AXFocusedUIElement", c"AXFocusedWindow", c"AXMainWindow"] {
+        let Some(element) = copy_element(&application, attribute) else {
+            continue;
+        };
+        if is_secure_text_field(&element) {
+            continue;
+        }
+        for field in [c"AXFilename", c"AXDocument"] {
+            if let Some(raw) = copy_url(&element, field)
+                && let Some(base) = crate::dictation::screen_vocabulary::document_basename(&raw)
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&base))
+            {
+                names.push(base);
+            }
+        }
+    }
+    names
+}
+
 /// Identity only at capture, never the window's title or selection: a
 /// capture with two paste commands must not put its summary in a different
 /// field of the same app, even when that field changed without any user
@@ -453,6 +482,26 @@ pub fn browser_pages(pid: i32) -> crate::dictation::browser_page::BrowserPages {
     pages
 }
 
+/// Every page a browser and its installed web apps show (`browser_pages`
+/// of each), the browser's own first. An installed app such as Google Meet
+/// can show its window from its own process (#3417).
+pub fn browser_and_web_app_pages(
+    pid: i32,
+    browser_bundle_id: &str,
+) -> crate::dictation::browser_page::BrowserPages {
+    let mut pages = browser_pages(pid);
+    for web_app in crate::microphone_activity::web_app_pids(browser_bundle_id) {
+        let app_pages = browser_pages(web_app);
+        for url in app_pages.urls {
+            pages.push_url(Some(url));
+        }
+        for title in app_pages.titles {
+            pages.push_title(Some(title));
+        }
+    }
+    pages
+}
+
 /// Asks a Chromium browser for its web accessibility tree, once per
 /// process. Other apps ignore the attribute.
 fn request_web_accessibility(pid: i32, application: &CfObject) {
@@ -739,6 +788,7 @@ mod tests {
     #[test]
     fn a_missing_attribute_is_none() {
         assert_eq!(focused_window_title(i32::MAX), None);
+        assert!(focused_document_names(i32::MAX).is_empty());
         assert_eq!(focused_window_text(i32::MAX), None);
         assert_eq!(focused_web_url(i32::MAX), None);
         assert_eq!(char_before_caret(i32::MAX), None);
@@ -753,6 +803,7 @@ mod tests {
         let own_pid = std::process::id() as i32;
         assert!(foreign_application(own_pid).is_none());
         assert_eq!(focused_window_title(own_pid), None);
+        assert!(focused_document_names(own_pid).is_empty());
         assert_eq!(focused_window_text(own_pid), None);
         assert_eq!(focused_web_url(own_pid), None);
         assert_eq!(char_before_caret(own_pid), None);

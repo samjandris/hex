@@ -62,6 +62,14 @@ pub(super) const SCENES: &[Scene] = &[
         ui.settings.ui_language = Some("zh".into());
         crate::desktop::i18n::apply(Some("zh"));
     }),
+    ("chinese-dictation", |ui| {
+        *ui = portal_fixture();
+        ui.settings.transcription = crate::transcription::models::TranscriptionSelection {
+            model: TranscriptionModelId::Qwen3Asr06B,
+            language: "zh".into(),
+        };
+        ui.picker.installed = Some(vec![TranscriptionModelId::Qwen3Asr06B]);
+    }),
     ("menus", |ui| {
         *ui = portal_fixture();
         ui.open = Some(Menu::Microphone);
@@ -758,11 +766,10 @@ pub(super) const SCENES: &[Scene] = &[
         ui.meetings.delete_armed = Some("preview-notes".into());
         ui.pane = Pane::Meetings;
     }),
-    // Labs › Delete transcript lines: two saved turns checked, the bar
-    // asking, then its one confirmation.
+    // Delete transcript lines: two saved turns checked, the bar asking,
+    // then its one confirmation.
     ("meetings-select", |ui| {
         *ui = mac_fixture();
-        ui.settings.labs.transcript_edits = true;
         ui.meetings.selection.select_lines(&[
             crate::meeting::TranscriptEntryKey {
                 source: crate::meeting::MeetingSource::System,
@@ -779,7 +786,6 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     ("meetings-select-confirm", |ui| {
         *ui = mac_fixture();
-        ui.settings.labs.transcript_edits = true;
         ui.meetings.selection.select_lines(&[
             crate::meeting::TranscriptEntryKey {
                 source: crate::meeting::MeetingSource::System,

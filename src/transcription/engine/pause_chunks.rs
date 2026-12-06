@@ -2,7 +2,7 @@
 //! long dictations.
 //!
 //! When a capture has no live stream (for example Unified English with Live
-//! Text off, or a non-streaming GGUF model), short dictations (<10 s) send
+//! Text off, or a non-streaming GGUF model), short dictations (<12 s) send
 //! nothing until release and take the single-clip offline path untouched. Once
 //! the speaker talks past the dictation minimum and pauses cleanly, each
 //! sealed chunk runs through the exact same offline whole-clip decoder on the
@@ -36,6 +36,8 @@ const MAX_IN_FLIGHT_CHUNKS: usize = 2;
 /// pauses at the start of a slice from biasing Unified English into
 /// unpunctuated output.
 const CHUNK_LEAD_IN_SAMPLES: usize = 1_600;
+/// Maximum quiet tail sent to the decoder (80 ms at 16 kHz).
+const CHUNK_TAIL_SAMPLES: usize = 1_280;
 
 /// One capture's background pause-chunk pre-encoder.
 ///
@@ -104,6 +106,7 @@ impl PauseChunks {
                 continue;
             }
             if self.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT_CHUNKS {
+                self.segmenter.set_piece_start(self.sealed_end);
                 continue;
             }
             let samples = recorded[self.sealed_end..cut].to_vec();
@@ -180,7 +183,9 @@ impl PauseChunks {
         (self.submitted > 0).then(|| PauseChunkFinish {
             session: self.id,
             sealed_end: self.sealed_end,
+            model: self.selection.model,
             cancel: self.cancel.clone(),
+            screen_terms: self.heard.take().unwrap_or_default(),
         })
     }
 
@@ -224,7 +229,11 @@ pub(crate) struct PreEncodeChunk {
 pub(crate) struct PauseChunkFinish {
     pub(super) session: u64,
     pub(super) sealed_end: usize,
+    model: crate::transcription::models::TranscriptionModelId,
     pub(super) cancel: CancelToken,
+    /// Labs › Words on screen's terms the chunks were decoded with, so a join
+    /// keeps a term's capital.
+    pub(super) screen_terms: Vec<String>,
 }
 
 /// Cached chunk transcripts held on the engine thread for the active capture.
@@ -278,7 +287,7 @@ pub(super) fn handle_chunk(
         entry.covered_samples += chunk_len;
         return;
     }
-    let samples = trim_leading_silence(chunk.samples);
+    let samples = trim_leading_silence(trim_trailing_silence(chunk.samples));
     let started = Instant::now();
     match run_chunk(&chunk.selection, samples, &chunk.cancel) {
         Ok(text) if !chunk.cancel.is_cancelled() => {
@@ -353,14 +362,44 @@ pub(crate) fn trim_leading_silence(mut samples: Vec<f32>) -> Vec<f32> {
     samples
 }
 
-/// Joins non-empty chunk transcripts and the tail transcript with single
-/// spaces, matching `gguf_session::transcribe_chunked`.
-pub(super) fn join_transcripts(mut prefix: Vec<String>, tail: &str) -> String {
-    let tail = tail.trim();
-    if !tail.is_empty() {
-        prefix.push(tail.to_string());
+/// Caps only confirmed quiet tail frames; original sample coverage is counted
+/// before this trim, so the next chunk still starts at the pause midpoint.
+fn trim_trailing_silence(mut samples: Vec<f32>) -> Vec<f32> {
+    let frames = samples.as_chunks::<FRAME_SAMPLES>().0;
+    // A fixed whole-chunk floor cannot climb into continuous speech.
+    let floor = frames
+        .iter()
+        .map(|frame| SpeechFrames::level_db(frame))
+        .fold(f32::INFINITY, f32::min);
+    if let Some(index) = frames
+        .iter()
+        .rposition(|frame| !SpeechFrames::quiet_at(SpeechFrames::level_db(frame), floor))
+    {
+        let end = (index + 1) * FRAME_SAMPLES;
+        samples.truncate(samples.len().min(end + CHUNK_TAIL_SAMPLES));
     }
-    prefix.join(" ")
+    samples
+}
+
+/// Joins non-empty chunk transcripts and the tail transcript without inserting
+/// ASCII spaces between adjacent spaceless CJK characters. A piece that follows
+/// one ending without sentence punctuation loses a bogus leading capital, since
+/// each chunk was decoded as its own clip: "they No longer" reads "they no
+/// longer", while names, acronyms, camelCase, "I", and active terms stay.
+pub(super) fn join_transcripts(prefix: Vec<String>, tail: &str, terms: &[String]) -> String {
+    let mut pieces: Vec<String> = Vec::with_capacity(prefix.len() + 1);
+    for piece in prefix.into_iter().chain(std::iter::once(tail.to_string())) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let piece = match pieces.last_mut() {
+            Some(previous) => super::pause_casing::join(previous, piece, terms),
+            None => piece.to_string(),
+        };
+        pieces.push(piece);
+    }
+    crate::transcription::cjk_spacing::join_pieces(pieces.iter().map(String::as_str))
 }
 
 #[cfg(target_os = "macos")]
@@ -419,6 +458,10 @@ impl Worker {
         }
         let started = Instant::now();
         self.start(&job);
+        // Active terms keep their own capital at a chunk start ("Alice",
+        // "Monday"); the saved list and the capture's screen terms both apply.
+        let mut terms = finish.screen_terms.clone();
+        terms.extend(crate::dictation::vocabulary::terms());
         let prefix = match take_usable(&mut self.chunk_cache, &finish, clip.len()) {
             Ok(texts) => texts,
             Err(reason) => {
@@ -435,7 +478,7 @@ impl Worker {
         let chunks = prefix.len();
         let tail_ms = tail.len() / 16;
         if tail.is_empty() || !crate::transcription::gguf_session::chunk_may_hold_speech(&tail) {
-            let text = join_transcripts(prefix, "");
+            let text = join_transcripts(prefix, "", &terms);
             let finish_ms = started.elapsed().as_millis() as u64;
             tracing::info!(
                 chunks,
@@ -445,6 +488,7 @@ impl Worker {
                 "finished chunked dictation"
             );
             job.finish(Ok(Transcribed {
+                model: Some(finish.model),
                 text,
                 source: Source::Chunked,
                 finish_ms,
@@ -465,7 +509,7 @@ impl Worker {
             offline(model, tail)
         })
         .map(|tail_text| {
-            let text = join_transcripts(prefix, &tail_text);
+            let text = join_transcripts(prefix, &tail_text, &terms);
             let finish_ms = started.elapsed().as_millis() as u64;
             tracing::info!(
                 chunks,
@@ -475,6 +519,7 @@ impl Worker {
                 "finished chunked dictation"
             );
             Transcribed {
+                model: super::model_id(model),
                 text,
                 source: Source::Chunked,
                 finish_ms,
@@ -502,6 +547,167 @@ mod tests {
     }
 
     #[test]
+    fn join_transcripts_preserves_english_spaces_and_omits_bogus_cjk_spaces() {
+        assert_eq!(
+            join_transcripts(vec!["First sentence.".into()], "Second sentence.", &[]),
+            "First sentence. Second sentence."
+        );
+        assert_eq!(
+            join_transcripts(
+                vec!["帮我把这个功能".into(), "测试一下".into()],
+                "再合并",
+                &[]
+            ),
+            "帮我把这个功能测试一下再合并"
+        );
+        assert_eq!(
+            join_transcripts(vec!["帮我把这个".into()], "PR merge 一下", &[]),
+            "帮我把这个 PR merge 一下"
+        );
+    }
+
+    #[test]
+    fn join_transcripts_lowercases_an_ordinary_word_started_mid_sentence() {
+        assert_eq!(
+            join_transcripts(
+                vec!["along the lines that they".into()],
+                "No longer allow it.",
+                &[]
+            ),
+            "along the lines that they no longer allow it."
+        );
+        assert_eq!(
+            join_transcripts(vec!["let someone know".into()], "In the right place.", &[]),
+            "let someone know in the right place."
+        );
+        assert_eq!(
+            join_transcripts(vec!["the big plan for".into()], "Maybe you should.", &[]),
+            "the big plan for maybe you should."
+        );
+        // The tail decode starts a fresh clip too, so it obeys the same rule.
+        assert_eq!(
+            join_transcripts(vec!["and then he said".into()], "How will that work?", &[]),
+            "and then he said how will that work?"
+        );
+        // Live seams where the chunk after one without punctuation opens a
+        // fresh clip with an ordinary capitalized word.
+        assert_eq!(
+            join_transcripts(vec!["maybe store".into()], "These best practices.", &[]),
+            "maybe store these best practices."
+        );
+        assert_eq!(
+            join_transcripts(
+                vec!["comparing to the phone".into()],
+                "Various other things.",
+                &[]
+            ),
+            "comparing to the phone various other things."
+        );
+        // A contraction and a quoted start still read as words.
+        assert_eq!(
+            join_transcripts(vec!["he told me".into()], "It's fine.", &[]),
+            "he told me it's fine."
+        );
+        assert_eq!(
+            join_transcripts(vec!["he said".into()], "\"Yeah, sure.\"", &[]),
+            "he said \"yeah, sure.\""
+        );
+    }
+
+    #[test]
+    fn join_transcripts_keeps_a_capital_after_a_sentence_ends() {
+        assert_eq!(
+            join_transcripts(vec!["finish the work.".into()], "No longer needed.", &[]),
+            "finish the work. No longer needed."
+        );
+        assert_eq!(
+            join_transcripts(vec!["Is it done?".into()], "No.", &[]),
+            "Is it done? No."
+        );
+        assert_eq!(
+            join_transcripts(vec!["we are done!".into()], "Then we ship.", &[]),
+            "we are done! Then we ship."
+        );
+        assert_eq!(
+            join_transcripts(vec!["he said \"stop.\"".into()], "Then left.", &[]),
+            "he said \"stop.\" Then left."
+        );
+        assert_eq!(
+            join_transcripts(vec!["完成了。".into()], "No.", &[]),
+            "完成了。No."
+        );
+    }
+
+    #[test]
+    fn join_transcripts_keeps_i_acronyms_camel_case_names_and_active_terms() {
+        assert_eq!(
+            join_transcripts(vec!["talk to".into()], "I think so.", &[]),
+            "talk to I think so."
+        );
+        assert_eq!(
+            join_transcripts(vec!["talk to".into()], "I'm sure.", &[]),
+            "talk to I'm sure."
+        );
+        assert_eq!(
+            join_transcripts(vec!["swap the".into()], "API keys.", &[]),
+            "swap the API keys."
+        );
+        assert_eq!(
+            join_transcripts(vec!["open it in".into()], "OpenCode now.", &[]),
+            "open it in OpenCode now."
+        );
+        assert_eq!(
+            join_transcripts(vec!["merge on".into()], "GitHub later.", &[]),
+            "merge on GitHub later."
+        );
+        assert_eq!(
+            join_transcripts(vec!["meet on".into()], "Monday morning.", &[]),
+            "meet on Monday morning."
+        );
+        let terms = vec!["Alice".to_string()];
+        assert_eq!(
+            join_transcripts(vec!["ask".into()], "Alice about it.", &terms),
+            "ask Alice about it."
+        );
+        assert_eq!(
+            join_transcripts(vec!["speak".into()], "English only.", &[]),
+            "speak English only."
+        );
+        assert_eq!(
+            join_transcripts(vec!["write it in".into()], "Rust today.", &[]),
+            "write it in Rust today."
+        );
+        // A saved or on-screen term keeps its capital even when it is a word
+        // the list would otherwise lower.
+        let terms = vec!["Swift".to_string()];
+        assert_eq!(
+            join_transcripts(vec!["ship it in".into()], "Swift soon.", &terms),
+            "ship it in Swift soon."
+        );
+        let terms = vec!["Not".to_string()];
+        assert_eq!(
+            join_transcripts(vec!["and".into()], "Not yet.", &terms),
+            "and Not yet."
+        );
+    }
+
+    #[test]
+    fn join_transcripts_leaves_a_lowercase_or_cjk_start_untouched() {
+        assert_eq!(
+            join_transcripts(vec!["we should".into()], "keep going.", &[]),
+            "we should keep going."
+        );
+        assert_eq!(
+            join_transcripts(vec!["帮我把这个".into()], "测试一下", &[]),
+            "帮我把这个测试一下"
+        );
+        assert_eq!(
+            join_transcripts(vec!["I said".into()], "\"3 items\".", &[]),
+            "I said \"3 items\"."
+        );
+    }
+
+    #[test]
     fn short_dictations_submit_zero_chunks_and_return_none_on_finish() {
         let (tx, rx) = mpsc::channel();
         let requests = Arc::new(AtomicU64::new(0));
@@ -521,7 +727,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let requests = Arc::new(AtomicU64::new(0));
         let mut chunks = PauseChunks::new(7, selection(), requests.clone(), tx);
-        let audio = utterance(&[(10_500, 600), (11_000, 600), (4_000, 0)], -70.0);
+        let audio = utterance(&[(12_500, 800), (13_000, 800), (4_000, 0)], -70.0);
         let mut cache = None;
         let mut chunk_index = 0;
 
@@ -545,7 +751,7 @@ mod tests {
         assert!(finish.sealed_end < audio.len());
         let prefix = take_usable(&mut cache, &finish, audio.len()).expect("usable");
         assert_eq!(
-            join_transcripts(prefix, "Tail sentence."),
+            join_transcripts(prefix, "Tail sentence.", &[]),
             "Chunk 0. Chunk 1. Tail sentence."
         );
     }
@@ -556,7 +762,7 @@ mod tests {
         let requests = Arc::new(AtomicU64::new(0));
         let mut chunks = PauseChunks::new(3, selection(), requests, tx);
         let audio = utterance(
-            &[(11_000, 600), (11_000, 600), (11_000, 600), (2_000, 0)],
+            &[(13_000, 800), (13_000, 800), (13_000, 800), (2_000, 0)],
             -70.0,
         );
         chunks.observe(&audio);
@@ -578,11 +784,30 @@ mod tests {
     }
 
     #[test]
+    fn deferred_cut_retries_at_the_next_pause_without_a_new_minimum_piece() {
+        let (tx, rx) = mpsc::channel();
+        let mut chunks = PauseChunks::new(77, selection(), Arc::new(AtomicU64::new(0)), tx);
+        let mut audio = utterance(&[(13_000, 800), (13_000, 800), (13_000, 800)], -70.0);
+        chunks.observe(&audio);
+        assert_eq!(chunks.submitted_chunks(), 2);
+        let sealed = chunks.sealed_end();
+        let Command::PreEncodeChunk(first) = rx.try_recv().unwrap() else {
+            panic!("chunk")
+        };
+        handle_chunk(&mut None, first, |_, _, _| Ok("first".into()));
+        audio.extend(utterance(&[(2_000, 800)], -70.0));
+        chunks.observe(&audio);
+        assert_eq!(chunks.submitted_chunks(), 3);
+        assert!(chunks.sealed_end() > sealed);
+        assert!(chunks.sealed_end() < audio.len());
+    }
+
+    #[test]
     fn dropping_unsubmitted_or_cancelled_chunks_aborts_and_notifies_engine() {
         let (tx, rx) = mpsc::channel();
         let requests = Arc::new(AtomicU64::new(0));
         let mut chunks = PauseChunks::new(9, selection(), requests, tx);
-        let audio = utterance(&[(11_000, 600), (2_000, 0)], -70.0);
+        let audio = utterance(&[(13_000, 800), (2_000, 0)], -70.0);
         chunks.observe(&audio);
         assert_eq!(chunks.submitted_chunks(), 1);
         let Command::PreEncodeChunk(chunk) = rx.try_recv().unwrap() else {
@@ -609,7 +834,7 @@ mod tests {
     fn failed_or_over_end_chunks_refuse_and_trigger_full_clip_fallback() {
         let (tx, rx) = mpsc::channel();
         let mut chunks = PauseChunks::new(5, selection(), Arc::new(AtomicU64::new(0)), tx);
-        let audio = utterance(&[(11_000, 600), (2_000, 0)], -70.0);
+        let audio = utterance(&[(13_000, 800), (2_000, 0)], -70.0);
         chunks.observe(&audio);
         let Command::PreEncodeChunk(chunk) = rx.try_recv().unwrap() else {
             panic!("expected chunk");
@@ -660,7 +885,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut chunks = PauseChunks::new(12, selection(), Arc::new(AtomicU64::new(0)), tx)
             .with_screen_terms(qdrant);
-        let audio = utterance(&[(10_500, 600), (11_000, 600), (4_000, 0)], -70.0);
+        let audio = utterance(&[(12_500, 800), (13_000, 800), (4_000, 0)], -70.0);
         let mut cache = None;
         let heard = record(&mut chunks, &rx, &audio, &mut cache);
 
@@ -673,7 +898,10 @@ mod tests {
         assert!(chunks.reusable_for(&selection(), &[], false));
         let finish = chunks.into_finish().expect("sealed chunks");
         let prefix = take_usable(&mut cache, &finish, audio.len()).expect("usable");
-        assert_eq!(join_transcripts(prefix, "Tail."), "Chunk. Chunk. Tail.");
+        assert_eq!(
+            join_transcripts(prefix, "Tail.", &[]),
+            "Chunk. Chunk. Tail."
+        );
     }
 
     thread_local! {
@@ -692,8 +920,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut chunks = PauseChunks::new(13, selection(), Arc::new(AtomicU64::new(0)), tx)
             .with_screen_terms(landing);
-        let audio = utterance(&[(10_500, 600), (11_000, 600), (4_000, 0)], -70.0);
-        let first = utterance(&[(10_500, 600)], -70.0).len() + 3_200;
+        let audio = utterance(&[(12_500, 800), (13_000, 800), (4_000, 0)], -70.0);
+        let first = utterance(&[(12_500, 800)], -70.0).len() + 3_200;
         let mut cache = None;
         let mut heard = record(&mut chunks, &rx, &audio[..first], &mut cache);
         READ_LANDED.with(|landed| landed.set(true));
@@ -734,7 +962,7 @@ mod tests {
         let requests = Arc::new(AtomicU64::new(0));
         let mut first = PauseChunks::new(10, selection(), requests.clone(), tx.clone());
         let mut second = PauseChunks::new(11, selection(), requests, tx);
-        let audio = utterance(&[(11_000, 600), (2_000, 0)], -70.0);
+        let audio = utterance(&[(13_000, 800), (2_000, 0)], -70.0);
 
         first.observe(&audio);
         let Command::PreEncodeChunk(chunk1) = rx.try_recv().unwrap() else {
@@ -768,5 +996,50 @@ mod tests {
             take_usable(&mut cache, &second_finish, audio.len()).unwrap(),
             vec!["Second.".to_string()]
         );
+    }
+    #[test]
+    fn continuous_speech_never_loses_its_final_three_seconds() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        let mut seed = 17;
+        let mut audio = noise(200, -45.0, &mut seed);
+        audio.extend(noise(10_000, -20.0, &mut seed));
+        let speech_end = audio.len();
+        assert_eq!(trim_trailing_silence(audio.clone()).len(), speech_end);
+        audio.extend(noise(800, -45.0, &mut seed));
+        let trimmed = trim_trailing_silence(audio.clone());
+        assert_eq!(trimmed.len(), speech_end + CHUNK_TAIL_SAMPLES);
+        assert!(trimmed == audio[..trimmed.len()]);
+    }
+
+    #[test]
+    fn sealed_chunk_caps_quiet_tail_without_changing_coverage() {
+        let (tx, rx) = mpsc::channel();
+        let mut chunks = PauseChunks::new(42, selection(), Arc::new(AtomicU64::new(0)), tx);
+        let audio = utterance(&[(12_500, 800), (2_000, 0)], f32::NEG_INFINITY);
+        chunks.observe(&audio);
+        let Command::PreEncodeChunk(chunk) = rx.try_recv().unwrap() else {
+            panic!("expected chunk");
+        };
+        let covered = chunk.samples.len();
+        let tail_trimmed = trim_trailing_silence(chunk.samples.clone());
+        assert_eq!(tail_trimmed.len(), 12_500 * 16 + CHUNK_TAIL_SAMPLES);
+        assert_eq!(tail_trimmed, audio[..tail_trimmed.len()]);
+        let expected = trim_leading_silence(tail_trimmed);
+        let mut cache = None;
+        handle_chunk(&mut cache, chunk, |_, samples, _| {
+            assert_eq!(samples, expected);
+            Ok("A clause".into())
+        });
+        let finish = chunks.into_finish().unwrap();
+        assert_eq!(finish.sealed_end, covered);
+        assert_eq!(covered, 12_830 * 16);
+        assert_eq!(
+            take_usable(&mut cache, &finish, audio.len()).unwrap(),
+            ["A clause"]
+        );
+        let quiet = vec![0.; 16_000];
+        assert_eq!(trim_trailing_silence(quiet.clone()), quiet);
+        let speech = utterance(&[(1_000, 0)], -70.0);
+        assert_eq!(trim_trailing_silence(speech.clone()), speech);
     }
 }

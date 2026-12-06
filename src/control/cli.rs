@@ -188,6 +188,12 @@ pub enum ControlCli {
         #[command(subcommand)]
         command: CommandsCommand,
     },
+    /// Sign in to ChatGPT so dictations transcribe and clean up with it
+    /// (this fork).
+    Chatgpt {
+        #[command(subcommand)]
+        command: crate::chatgpt::ChatgptCommand,
+    },
     /// List the Labs features, or turn one on or off.
     Labs {
         #[command(subcommand)]
@@ -576,6 +582,7 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
                 crate::personal_commands::check_workspace().map(|report| println!("{report}"))
             }
         }),
+        ControlCli::Chatgpt { command } => report(crate::chatgpt::run(&command)),
         ControlCli::Labs { command } => report(crate::labs::run(command.as_ref())),
         ControlCli::Experiments { .. } => report(crate::labs::run_retired_experiments()),
         ControlCli::Annotate { command } => capture(command),
@@ -821,7 +828,7 @@ fn meetings(command: crate::control::transcript_cli::MeetingsCommand) -> u8 {
         MeetingsCommand::Record { title, output } => {
             send(ControlCommand::MeetingRecord { title }, output)
         }
-        MeetingsCommand::Stop { output } => send(ControlCommand::MeetingStop, output),
+        MeetingsCommand::Stop { id, output } => send(ControlCommand::MeetingStop { id }, output),
         MeetingsCommand::CopyLast { output } => send(ControlCommand::MeetingCopyLast, output),
         MeetingsCommand::Delete { id, output } => {
             send(ControlCommand::MeetingDelete { id }, output)
@@ -932,8 +939,7 @@ pub enum CaptureCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// What routing sees for a capture and what it decides (Scrawl's
-    /// `route --explain`). Sends nothing.
+    /// What routing sees for a capture and what it decides. Sends nothing.
     Route {
         /// A bundle name, path, or `latest`.
         capture: String,
@@ -1448,8 +1454,8 @@ mod tests {
         assert!(text.starts_with("Hex 2.3.1 (pid 42, 412 MB)\n"));
         assert!(text.contains("Meeting      recording “Design sync” for 1:02:03\n"));
         assert!(text.ends_with("Labs         none\n"));
-        report.labs = vec!["live-text".into(), "live-chapters".into()];
-        assert!(human_status(&report).ends_with("Labs         live-text, live-chapters\n"));
+        report.labs = vec!["live-text".into(), "meeting-shortcut".into()];
+        assert!(human_status(&report).ends_with("Labs         live-text, meeting-shortcut\n"));
     }
 
     #[test]

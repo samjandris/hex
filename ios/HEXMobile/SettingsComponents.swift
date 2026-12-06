@@ -1,5 +1,24 @@
 import SwiftUI
 
+/// Hex's content column widths: an iPhone's, and a wide window's (the Duo unfolded, an iPad).
+enum HexLayout {
+    /// An iPhone's column.
+    static let compactColumn: CGFloat = 500
+    /// A wide window's: the settings pages and onboarding.
+    static let wideColumn: CGFloat = 680
+
+    /// The column a screen's content sits in: 500 pt on an iPhone, 680 in a wide window.
+    static func column(for sizeClass: UserInterfaceSizeClass?) -> CGFloat {
+        sizeClass == .regular ? wideColumn : compactColumn
+    }
+
+    /// The practice step's column: in a wide window its field matches the keyboard under it, so
+    /// it takes the whole safe area; an iPhone keeps its 500 pt.
+    static func practiceColumn(for sizeClass: UserInterfaceSizeClass?) -> CGFloat? {
+        sizeClass == .regular ? nil : compactColumn
+    }
+}
+
 /// The home screen's four settings pages.
 enum SettingsPage: String, Hashable, CaseIterable {
     case dictation
@@ -28,18 +47,28 @@ enum SettingsPage: String, Hashable, CaseIterable {
 
 /// A settings page: a short scrolling column of cards under an inline title.
 struct SettingsPageScaffold<Content: View>: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let title: LocalizedStringKey
     /// The `id` of a row to start at instead of the top.
     var startsAt: String?
     @ViewBuilder var content: Content
 
+    /// A wide window's bar draws its inline title at the window's edge: the page's title goes in
+    /// the column then, lined up with the cards.
+    private var wideWindow: Bool { sizeClass == .regular }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if wideWindow {
+                        Text(title)
+                            .font(.headline)
+                            .foregroundStyle(HexTheme.textBase)
+                    }
                     content
                 }
-                .frame(maxWidth: 500)
+                .frame(maxWidth: HexLayout.column(for: sizeClass))
                 .padding(.horizontal, HexTheme.pageMargin)
                 .padding(.top, 8)
                 .padding(.bottom, 28)
@@ -54,7 +83,7 @@ struct SettingsPageScaffold<Content: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(SettingsSnapshotFixture.scrollsToEnd ? .bottom : .top)
         .background(HexTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle(title)
+        .navigationTitle(wideWindow ? Text("") : Text(title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(HexTheme.bgDeep, for: .navigationBar)
     }
@@ -371,10 +400,14 @@ struct SettingsSegments<Item: Hashable>: View {
 /// `KeyboardSetupMonitor.refresh` and `DictationController` supply the matching state.
 enum SettingsSnapshotFixture {
     static let scene: String? = {
+        #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: "--snap-state"), idx + 1 < args.count else { return nil }
         let value = args[idx + 1]
         return value.hasPrefix("settings-") || value.hasPrefix("setup-sheet") ? value : nil
+        #else
+        return nil
+        #endif
     }()
 
     static var initialPath: [SettingsPage] {
@@ -412,6 +445,7 @@ enum SettingsSnapshotFixture {
     /// Writes the page's switches to the App Group so every run renders the same.
     @MainActor
     static func applyDefaults() {
+        #if DEBUG
         guard let scene, scene.hasPrefix("settings-") else { return }
         let on = scene.contains("-on")
         let keyboard = FullKeyboardSettings()
@@ -435,6 +469,7 @@ enum SettingsSnapshotFixture {
         keyboard.keyboardTheme = .automatic
         keyboard.suggestSwearWords = on
         keyboard.keyPopups = true
+        keyboard.animateSuggestions = true
         keyboard.haptics = true
         keyboard.emojiKey = true
         keyboard.emojiSuggestions = true
@@ -469,11 +504,12 @@ enum SettingsSnapshotFixture {
         // Settings scenes skip preparing a model, so this only draws the switch.
         MultilingualParakeetSettings().isEnabled = on || scene.contains("-multilingual-")
         if scene == "settings-review-prompt" {
-            UserDefaults(suiteName: KeyboardBridge.appGroup)?.set(
+            KeyboardBridge.sharedDefaults?.set(
                 ReviewPrompt.minimumDictations,
                 forKey: "successful_dictation_count"
             )
             UserDefaults.standard.removeObject(forKey: ReviewPrompt.promptedVersionKey)
         }
+        #endif
     }
 }

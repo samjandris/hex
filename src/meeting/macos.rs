@@ -350,6 +350,8 @@ pub(super) fn create_tap_aggregate_at(
 struct ScreenCaptureSource {
     stream: SCStream,
     error: Arc<Mutex<Option<String>>>,
+    mute_controller: Option<crate::audio::recording_environment::RecordingEnvironmentController>,
+    mute_session: Option<crate::audio::recording_environment::RecordingEnvironmentSession>,
 }
 
 impl ScreenCaptureSource {
@@ -422,13 +424,40 @@ impl ScreenCaptureSource {
         stream
             .start_capture()
             .wrap_err("could not start meeting capture")?;
-        Ok(Self { stream, error })
+        let mut source = Self {
+            stream,
+            error,
+            mute_controller: None,
+            mute_session: None,
+        };
+        source.sync_playback_mute();
+        Ok(source)
+    }
+
+    fn sync_playback_mute(&mut self) {
+        if crate::meeting::playback_muted() {
+            if self.mute_session.is_none() {
+                let controller = self
+                    .mute_controller
+                    .get_or_insert_with(
+                        crate::audio::recording_environment::RecordingEnvironmentController::start,
+                    )
+                    .clone();
+                self.mute_session = Some(
+                    controller.begin_capture(crate::app_settings::RecordingAudioBehavior::Mute),
+                );
+            }
+        } else {
+            self.mute_session = None;
+        }
     }
 }
 
 impl LiveSource for ScreenCaptureSource {
     fn poll(&mut self, _sink: &PacketSink) -> std::result::Result<(), String> {
+        self.sync_playback_mute();
         thread::sleep(POLL_INTERVAL);
+        self.sync_playback_mute();
         // Only every-output capture falls back to this; another choice
         // reopens the source into it, even mid-recording.
         if !effective().is_all() {
@@ -452,6 +481,7 @@ impl LiveSource for ScreenCaptureSource {
 
 impl Drop for ScreenCaptureSource {
     fn drop(&mut self) {
+        self.mute_session = None;
         let _ = self.stream.stop_capture();
     }
 }
@@ -578,12 +608,23 @@ fn decode_audio(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     }
     let channels = format.audio_channel_count()? as usize;
     let bytes_per_frame = format.audio_bytes_per_frame()? as usize;
-    let bytes_per_sample = bytes_per_frame.checked_div(channels)?;
+    if channels == 0 {
+        return None;
+    }
     let bits_per_channel = format.audio_bits_per_channel()?;
     let flags = format.audio_format_flags()?;
     let frames = usize::try_from(sample.num_samples()).ok()?;
     let buffers = sample.audio_buffer_list().ok()?;
-    if buffers.num_buffers() == channels && channels > 1 {
+    let planar = flags & (1 << 5) != 0 || (buffers.num_buffers() == channels && channels > 1);
+    let bytes_per_sample = if planar {
+        bytes_per_frame
+    } else {
+        bytes_per_frame.checked_div(channels)?
+    };
+    if bytes_per_sample == 0 {
+        return None;
+    }
+    if planar {
         let channel_samples: Vec<Vec<f32>> = buffers
             .iter()
             .map(|buffer| {
@@ -632,6 +673,9 @@ pub(super) fn decode_samples(
     bits_per_channel: u32,
     flags: u32,
 ) -> Option<Vec<f32>> {
+    if bytes_per_sample == 0 {
+        return None;
+    }
     let required = samples.checked_mul(bytes_per_sample)?;
     if bytes.len() < required {
         return None;
@@ -667,6 +711,11 @@ pub(super) fn decode_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_sample_width_is_rejected_without_ffi_panic() {
+        assert!(decode_samples(&[], 10, 0, 32, 1).is_none());
+    }
 
     #[test]
     fn screen_capture_fallback_activates_after_three_consecutive_tap_failures() {

@@ -17,10 +17,11 @@
 //! and asks [`Labels`].
 //!
 //! A speaker comes from one place: what a call app showed while the
-//! meeting recorded (Labs › Speaker names; macOS, Slack huddles). A reader
-//! beside the recording saves what it sees ([`SpeakerReader`]), and the
-//! names are worked out from that, while the meeting records
-//! ([`LiveNames`]) and again when it is over ([`name_transcript`]). With
+//! meeting recorded (Labs › Speaker names; macOS and Windows, Slack
+//! huddles). A reader beside the recording saves what it sees
+//! ([`SpeakerReader`]), and the names are worked out from that, while the
+//! meeting records ([`LiveNames`]) and again when it is over
+//! ([`name_transcript`]). With
 //! the lab off, or in any other call, every table is empty and every line
 //! is called what it was always called.
 
@@ -33,30 +34,39 @@ use super::{MeetingManifest, MeetingSource, TranscriptEntry};
 
 // Naming speakers from what a call app shows.
 //
-// The reader and what it reads through are macOS only: they take the
-// snapshot Hex's Accessibility client makes, and Windows and Linux Hex have
-// no such client yet. The rules that name a transcript from saved evidence
-// are every OS's.
-#[cfg(target_os = "macos")]
+// The reader and what it reads through are macOS and Windows only: they
+// take the snapshot Hex's Accessibility client (macOS) or UI Automation
+// reader (Windows) makes, and Linux Hex has no such client yet. The rules
+// that name a transcript from saved evidence are every OS's.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod adapter;
 mod calibrate;
+mod campplus;
 mod evidence;
+mod fbank;
 mod floor;
+mod handoff;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod meet;
+mod model;
 mod names;
 mod naming;
-#[cfg(target_os = "macos")]
+pub(super) use naming::CarryoverScope;
+mod prepared;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod reader;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod registry;
 mod resolve;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod slack;
-#[cfg(target_os = "macos")]
+mod voiceprints;
 mod watch;
 
-pub(super) use naming::{LiveNames, LiveTable, name_transcript};
-#[cfg(target_os = "macos")]
+pub(super) use naming::{LiveNames, LiveTable, name_transcript_timed};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) use watch::SpeakerReader;
+pub(super) use watch::floor_transitions;
 
 /// The longest name the table keeps, in characters.
 const NAME_CHARS: usize = 64;
@@ -196,6 +206,8 @@ pub enum NameSource {
 /// One remote speaker a meeting could name.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Speaker {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<evidence::ParticipantKey>,
     id: SpeakerId,
     name: SpeakerName,
     from: NameSource,
@@ -219,6 +231,7 @@ impl Speakers {
             .find(|id| self.name(id).is_none())
             .expect("a meeting has fewer speakers than there are ids");
         self.0.push(Speaker {
+            key: None,
             id: id.clone(),
             name,
             from,
@@ -249,6 +262,8 @@ impl From<Vec<serde_json::Value>> for Speakers {
     fn from(saved: Vec<serde_json::Value>) -> Self {
         #[derive(Deserialize)]
         struct Saved {
+            #[serde(default)]
+            key: Option<evidence::ParticipantKey>,
             id: String,
             name: SpeakerName,
             from: NameSource,
@@ -263,7 +278,12 @@ impl From<Vec<serde_json::Value>> for Speakers {
                 continue;
             };
             let (name, from) = (row.name, row.from);
-            speakers.0.push(Speaker { id, name, from });
+            speakers.0.push(Speaker {
+                id,
+                name,
+                from,
+                key: row.key,
+            });
         }
         speakers
     }

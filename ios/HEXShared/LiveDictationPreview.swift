@@ -275,7 +275,7 @@ final class LiveDictationPreviewHost {
         }
     }
 
-    private static let log = Logger(subsystem: "anomaly.hex.mobile.keyboard", category: "capture-probe")
+    private static let log = Logger(subsystem: "com.samjandris.hex.mobile.keyboard", category: "capture-probe")
 
     private static func spring(_ duration: TimeInterval, _ changes: @escaping () -> Void, completion: (() -> Void)? = nil) {
         UIView.animate(
@@ -291,7 +291,7 @@ final class LiveDictationPreviewHost {
         guard let preview, let keyboard else { return }
         let layout = keyboard.engine.layout
         preview.frame = layout.keysAreaFrame.offsetBy(dx: keyboard.plane.frame.minX, dy: keyboard.plane.frame.minY)
-        let side = layout.horizontalInset + layout.metrics.side + 4
+        let column = layout.liveColumn
         var bottom: CGFloat = 10
         // The globe keeps working where the keyboard has one: its button is above the words.
         if let globe = layout.key(.globe), !keyboard.globeButton.isHidden {
@@ -302,7 +302,12 @@ final class LiveDictationPreviewHost {
         } else {
             preview.globeFrame = nil
         }
-        preview.textInsets = UIEdgeInsets(top: layout.metrics.rowGap + 4, left: side, bottom: bottom, right: side)
+        preview.textInsets = UIEdgeInsets(
+            top: layout.metrics.rowGap + 4,
+            left: column.lowerBound + 4,
+            bottom: bottom,
+            right: preview.bounds.width - column.upperBound + 4
+        )
         preview.orientation = keyboard.orientation
     }
 }

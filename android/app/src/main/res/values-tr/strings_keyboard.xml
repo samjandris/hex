@@ -13,6 +13,7 @@
     <string name="keyboard_note_microphone">Mikrofon kullanılamıyor. Tekrar deneyin.</string>
     <string name="keyboard_note_transcribe">Yazıya dökülemedi. Tekrar deneyin.</string>
     <string name="keyboard_note_no_speech">Konuşma duyulmadı</string>
+    <string name="keyboard_note_mic_muted">Telefon mikrofonu sessize aldı. Modlarını ve mikrofon erişimini kontrol edin</string>
     <string name="keyboard_note_model">Konuşma modeli kullanılamıyor</string>
     <string name="keyboard_note_minute">1 dakikada durduruldu</string>
     <string name="keyboard_note_swipe">Kaydırarak yazma şu dilde henüz kullanılamıyor: %1$s</string>
@@ -36,14 +37,19 @@
     <string name="keyboard_suggest">Öner: %1$s</string>
     <string name="keyboard_suggest_emoji">Emoji öner: %1$s</string>
     <string name="keyboard_menu">Hex menüsü</string>
-    <string name="keyboard_menu_open">"Hex menüsü  ›"</string>
+    <string name="keyboard_menu_open">Hex menüsü</string>
     <string name="keyboard_menu_done">Bitti</string>
     <string name="keyboard_numbers">Rakamlar ve simgeler</string>
     <string name="keyboard_letters">Harfler</string>
     <string name="keyboard_emoji">Emoji</string>
+    <string name="emoji_search_hint">Emoji ara</string>
+    <string name="emoji_search_none">Emoji yok</string>
+    <string name="emoji_search_close">Aramayı kapat</string>
     <string name="keyboard_tool_paste">Yapıştır</string>
     <string name="keyboard_tool_settings">Klavye ayarları</string>
     <string name="keyboard_tool_undo">Otomatik düzeltmeyi geri al</string>
+    <string name="keyboard_tools_show">Klavye araçlarını göster</string>
+    <string name="keyboard_tools_hide">Önerileri göster</string>
     <string name="keyboard_next">Sonraki klavye</string>
     <string name="keyboard_hex">Hex dikte</string>
     <string name="keyboard_space">Boşluk</string>
@@ -76,6 +82,7 @@
     <string name="keyboard_menu_feedback">Yazma geri bildirimi</string>
     <string name="keyboard_menu_accents">Daha fazla karakter</string>
     <string name="keyboard_menu_clipboard">Pano</string>
+    <string name="keyboard_paste_copied">“%1$s” yapıştır</string>
     <string name="keyboard_menu_volume">Ses düzeyi</string>
     <string name="keyboard_clipboard_empty">Kopyaladığınız metin burada bir saat görünür</string>
     <string name="keyboard_clipboard_hint">Yapıştırmak için dokunun, sabitlemek veya silmek için basılı tutun</string>

@@ -229,7 +229,8 @@ fn read_into(
     let now_ms = Cell::new(0);
     let mut looks = VecDeque::from(looks);
     let mut looked_at_ms = Vec::new();
-    let tally = run(
+    let tally = run_every(
+        POLL_MS,
         state,
         &invented_app,
         || {
@@ -287,6 +288,7 @@ fn floor(at_ms: u64, holder: Option<u32>) -> Evidence {
         at_ms,
         holder: holder.map(key),
         local_speaking: false,
+        took_ms: 0,
     }
 }
 
@@ -939,19 +941,16 @@ fn a_slow_look_is_followed_by_a_rest_and_one_look_not_by_the_ones_it_missed() {
     let looks = vec![
         // At once: the next look comes a whole pace after this one began.
         (call(&seen), 0),
-        // Within the pace: the next still comes a pace after this began.
+        // Within half the pace: the next still comes a pace after this began.
         (call(&seen), 200),
-        // Past it: three looks were due meanwhile. One is taken, after a
-        // rest.
+        // Past it: three looks were due meanwhile; slow-look backoff caps rest at 2_000 ms.
         (call(&seen), 1_600),
-        // Most of the pace: the rest is kept whole, and the next look
-        // comes a little late.
+        // Over half the pace: rest backs off to `2 * took_ms` (800 ms).
         (call(&seen), 400),
         (call(&seen), 0),
     ];
-    let (tally, looked_at_ms) = read_into(PollState::continuing(&[]), looks, 3_800, |_| Ok(()));
-    assert_eq!(REST_MS, 250);
-    assert_eq!(looked_at_ms, [0, 500, 1_000, 2_850, 3_500]);
+    let (tally, looked_at_ms) = read_into(PollState::continuing(&[]), looks, 6_000, |_| Ok(()));
+    assert_eq!(looked_at_ms, [0, 500, 1_000, 4_600, 5_800]);
     assert_eq!(tally.looks(), 5);
 }
 
@@ -994,4 +993,69 @@ fn stopping_ends_the_reader_with_nothing_read_or_written_afterwards() {
         panic!("nothing is saved")
     });
     assert_eq!((tally, looked_at_ms), (Tally::default(), Vec::new()));
+}
+
+#[test]
+fn run_every_polls_at_hundred_milliseconds_dedups_floor_and_backs_off_when_slow() {
+    let kit = tile(KIT, "Kit").local();
+    let priya = tile(PRIYA, "Priya Nair");
+    let now_ms = Cell::new(0);
+    // Looks at 0, 100, 200, 300, 400, 500 (Priya speaking), 600 (nobody, slow 150 ms -> 300 ms backoff -> 1_050).
+    let mut script = VecDeque::from([
+        (call(&[kit, priya.speaking()]), 4_u64),
+        (call(&[kit, priya.speaking()]), 7),
+        (call(&[kit, priya.speaking()]), 8),
+        (call(&[kit, priya.speaking()]), 6),
+        (call(&[kit, priya.speaking()]), 9),
+        (call(&[kit, priya.speaking()]), 12),
+        (call(&[kit, priya]), 150),
+        (call(&[kit, priya]), 5),
+    ]);
+    let mut saved = Vec::new();
+    let mut looked_at_ms = Vec::new();
+    let tally = run_every(
+        100,
+        PollState::continuing(&[]),
+        &invented_app,
+        || {
+            looked_at_ms.push(now_ms.get());
+            let (snap, d) = script.pop_front().unwrap();
+            now_ms.set(now_ms.get() + d);
+            snap
+        },
+        &mut Recording {
+            now_ms: &now_ms,
+            stops_at_ms: 1_120,
+        },
+        &mut |lines: &[Evidence]| {
+            saved.extend_from_slice(lines);
+            Ok(())
+        },
+    );
+    assert_eq!(tally.looks(), 8);
+    assert_eq!(looked_at_ms, [0, 100, 200, 300, 400, 500, 600, 1_050]);
+    let floors = saved
+        .iter()
+        .filter_map(|line| match line {
+            Evidence::Floor {
+                at_ms,
+                holder,
+                took_ms,
+                ..
+            } => Some((*at_ms, *holder, *took_ms)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // 0 ms (onset), 100 ms (Held confirmation), 200..400 deduplicated (< 375 ms),
+    // 500 ms (heartbeat >= 375 ms), 600 ms (speaker change to None), 1_050 ms (>= 375 ms).
+    assert_eq!(
+        floors,
+        [
+            (0, Some(key(2)), 4),
+            (100, Some(key(2)), 7),
+            (500, Some(key(2)), 12),
+            (600, None, 150),
+            (1_050, None, 5),
+        ]
+    );
 }

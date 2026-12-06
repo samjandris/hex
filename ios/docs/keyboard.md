@@ -66,8 +66,8 @@ word is: an empty slot, beside the Hex key, or a bar with nothing in it,
 through the Hex key's own path (`HexKeyGesture`, `hexKeyHeld`), but not
 while the bar shows the Full Access hint or a notice. A tap there does nothing,
 a slide cancels it, and a word's slot keeps its tap and its hold (Add to
-vocabulary). The bar's Paste is plain text on the words' line, and Paste and
-Next keyboard centre on the keyboard's middle, not the strip's. Paste shows
+vocabulary). The bar's Paste is plain text on the words' line, and Undo dictation,
+Paste and Next keyboard centre on the keyboard's middle, not the strip's. Paste shows
 only while the field is empty, as Apple's keyboard offers a copy, and Code
 from Messages only in an empty one-time-code field with a number pad or with
 autocorrection set either way (as WebKit sets it on Safari's
@@ -119,7 +119,8 @@ most one word of context on each side. Only plain text fields that allow
 autocorrect count (`TypingJournal.allows`). Nothing leaves the iPhone.
 
 - **Typing:** words you erase and retype, autocorrect fixes you undo from the
-  strip, suggestions you pick, and autocorrections you turn down by
+  strip (or by erasing the correction with backspace and retyping what you
+  typed), suggestions you pick, and autocorrections you turn down by
   tapping what you typed. A word you erase and retype counts only when it was
   plausibly a slip of the new one (`TypingLearning.isSlip`): the same word with
   other capitals or an apostrophe ("Im" then "I'm"), or, two letters or more,
@@ -153,7 +154,8 @@ autocorrect count (`TypingJournal.allows`). Nothing leaves the iPhone.
   in-keyboard dictation and in the app before custom vocabulary and cleanup,
   whole words only (never inside a longer, hyphenated, dotted, or slashed
   word) and following the original's case unless the fix has capitals. Its
-  meant words join the Apple Speech hints after custom vocabulary's.
+  meant words join the Apple Speech hints after custom vocabulary's, and
+  single-word ones spell and protect your words on the keys too.
   Typing insights lists these dictation fixes with a switch each and the share of
   dictations kept and edited; Delete what Hex learned erases everything,
   including what a running keyboard still holds.
@@ -416,7 +418,9 @@ distance: a turn or pause no key of the word explains costs, and so does a key t
 goes straight through without a pause on it), and weighed with the model's word-pair
 frequency after the word before. A straight stroke runs over the letters between its
 ends, so the path alone can't tell "tired" from "tied" or "wire" from "write" (X
-tester: guesses didn't account for the letters under the swipe); a pause on r can.
+tester: guesses didn't account for the letters under the swipe); a pause on r can, and a
+small single-key loop or stationary hold disambiguates doubled letters ("too" from "to",
+"off" from "of", "poll" from "pool") with 240 Hz coalesced touches feeding the stroke.
 English contractions, which the Google Books model barely counts, and your own words
 (Contacts names and other `UILexicon` terms, one-word
 text replacements, words you kept) are read beside it. It never reads a slur, and reads
@@ -494,7 +498,7 @@ Gboard switch with a long press on the globe, but a Face ID
 iPhone shows no globe in a third-party keyboard and Hex's space-bar slide is its cursor
 trackpad, so this follows SwiftKey: with two or more languages the cursor slides once the
 space bar was held still for 0.35 s (the hold that starts Apple's trackpad, below), a slide
-before that is a swipe, and one shorter than 24 pt types a space
+before that is a swipe, and one shorter than 40 pt types a space
 (`FullKeyboardEngine.trackpadHoldDelay`, `languageSwipeDistance`).
 The globe key is unchanged. The keyboard comes back in the language it was left in, in
 every app and field, as Apple's keyboards do (black box: a switch in Messages held in
@@ -837,7 +841,7 @@ unmeasured and keeps the 38 pt strip it had (247, 254 and 266 pt). Apple's keybo
 the same keycaps, but upright its panel is 7 pt taller under the keys on an 844 to 874 pt
 iPhone and 2 pt shorter on a 900 pt or taller one, so on iOS 26 Hex's rows sit 7 pt higher
 (row 4 whole, 260 pt) or 2 pt lower (270 pt) to stay on Apple's (`KeyboardMetrics.appleRowsAreIOS26`);
-the SE is the same on both. iOS 18 is unmeasured (the Studio has no iOS 18 simulator) and
+the SE is the same on both. iOS 18 is unmeasured (no iOS 18 simulator installed) and
 keeps the iOS 27 rows Hex drew there before.
 Turned, the bar is 44 pt with 6 pt to row 1 and the keyboard 204 pt (32 pt keycaps on a 40 pt pitch); on iOS
 26 Apple's turned keycaps are 27.33 pt on a 35.33 pt pitch ending 4 pt above the bottom, and
@@ -1011,16 +1015,18 @@ tall), the full keyboard splits as Apple's does there (`SplitGeometry`): each ha
 the keyboard's side with Apple's 46.3 pt keys on a 57 pt pitch, row 2 half a key in
 and row 3's letters a key and a half, an odd row's middle key on both halves (G and V
 in English), a space bar on each half, and nothing in the middle, where a tap types
-nothing. The strip sits over the right half, where Apple's predictions are; the
-recording bar still spans the top. Every layout splits by the same rule (measured
-against Apple's English split only; AZERTY, QWERTZ, Russian and the rest follow the
-rule unchecked), and every page (123, #+=). Spatial autocorrect reads taps as on the
-unsplit keyboard (`KeyboardLayout.unsplitX`), so either G is one key. Apple's split
-follows its own Split Keyboard preference, which a keyboard extension can't read, so
-Hex splits whenever the Duo is in that posture (the iOS 27.2 simulator has Apple's off
-until `KeyboardShouldSplitInDefaultContext` is set). Settings › Labs › Join the
-keyboard when unfolded (off by default, `experiments.joinKeyboardWhenUnfolded`, App
-Group) draws one joined keyboard there instead: unfoldedWide's own 39 pt rows on a
+nothing. The strip sits over the right half, where Apple's predictions are. The Full
+Access hint runs across the empty band over the other half, so both of its lines read
+whole, and a live dictation's recording bar and words keep a centred column no wider
+than 600 pt (`KeyboardLayout.liveColumn`), ✕ and ✓ at its end. Every layout splits by
+the same rule (measured against Apple's English split only; AZERTY, QWERTZ, Russian
+and the rest follow the rule unchecked), and every page (123, #+=). Spatial autocorrect
+reads taps as on the unsplit keyboard (`KeyboardLayout.unsplitX`), so either G is one
+key. Apple's split follows its own Split Keyboard preference, which a keyboard extension
+can't read, so Hex splits whenever the Duo is in that posture (the iOS 27.2 simulator
+has Apple's off until `KeyboardShouldSplitInDefaultContext` is set). Settings › Labs ›
+Join the keyboard when unfolded (off by default, `experiments.joinKeyboardWhenUnfolded`,
+App Group) draws one joined keyboard there instead: unfoldedWide's own 39 pt rows on a
 51.7 pt row pitch, 19 pt in from the keyboard's own side as unfoldedTall's keys sit
 from its screen's, with the iPhone's portrait bottom row (123 and the globe to z's
 right edge, the emoji key on x's column when the globe shows, space after them,
@@ -1114,8 +1120,8 @@ takes the 8 pt gap under the strip (on the Duo, the strip's bottom 4 pt below it
 pills, `KeyboardLayout.stripTouchBand`), so a tap just above a keycap types it
 rather than picking a suggestion (Apple's keys reach about 8 pt above theirs,
 measured in the simulator). While you type (a
-key is down, or one went down or came up in the last 0.25 s) the strip's whole
-lower half goes to the row-1 key below the finger
+key is down, or one went down or came up in the last 0.12 s) the strip's bottom
+8 pt rim goes to the row-1 key below the finger
 (`FullKeyboardEngine.takesStripTouch`): Record typing logs showed every strip
 pick that soon after a key was an e aimed high landing on the left slot, which
 kept "th" and typed a space where "the" was meant; nobody reads a new suggestion
@@ -1241,7 +1247,7 @@ Feedback › Sound, with no setting of Hex's. Apple's keyboard has other sounds 
 the modifier keys, but the click is the only keyboard sound a keyboard may play, so every key
 gets it. In the iOS 27.2 simulator each press reaches the system click (system sound 1104,
 in the keyboard's log) with Full Access or without, and none with the Sound switch off; on
-an iPhone, Apple's guide says it needs Allow Full Access.
+an iPhone, Apple's guide says it needs Allow Full Access. Settings › Labs › Steadier key haptics (`experiments.coreHapticsKeyTicks`, off by default) drives key ticks through `CHHapticEngine` instead of `UIImpactFeedbackGenerator`.
 
 ## Slides from 123, #+= and shift (full keyboard)
 
@@ -1372,7 +1378,7 @@ emoji font draws them. Nothing leaves the iPhone.
 ## GPU Dot Scope (`HEXShared/DotScope.swift`, `DotScopeShader.metal`)
 
 Both `HEXMobile` and `HEXKeyboard` render Hex's desktop menu-bar braided
-oscilloscope (`src/dot_scope.rs`, `src/rune_hud.wgsl`) at native display
+oscilloscope (`src/rune_hud/dot_scope.rs`, `src/rune_hud.wgsl`) at native display
 refresh via `CAMetalLayer` + `CADisplayLink`, pausing at 0% CPU/GPU once
 settled in idle. The keyboard extension mounts it only while a capture or
 transcription is active and shows a static `Canvas` dot row at rest, so a
