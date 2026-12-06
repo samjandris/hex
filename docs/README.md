@@ -31,6 +31,7 @@ Start with the document for your task.
 - [`plans/release-service.md`](plans/release-service.md): Anomaly release service target names, `install.json` receipt, and updater client rules.
 - [`windows-signing.md`](windows-signing.md): Azure Artifact Signing and three-step Inno Setup engine signing for Smart App Control.
 - [`test-builds.md`](test-builds.md): unsigned per-push `Hex Test` artifacts and isolated `hex-test` data root.
+- [`chatgpt.md`](chatgpt.md): this fork's ChatGPT sign-in, transcription, and cleanup.
 
 ## Releases
 

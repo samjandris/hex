@@ -42,6 +42,8 @@ mod caps_lock_dictation;
 mod capture_host;
 #[cfg(hex_capture)]
 mod capture_zip;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod chatgpt;
 #[cfg(target_os = "macos")]
 mod codesign;
 mod continuation;

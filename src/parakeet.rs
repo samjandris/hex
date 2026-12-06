@@ -107,6 +107,8 @@ struct InferenceJob {
     /// Labs › Stop phrase: the words its capture ended with, read when the
     /// phrase was heard, removed from the transcript before processing.
     stop_phrase: Option<String>,
+    /// While signed in to ChatGPT, its transcription of the same clip.
+    chatgpt: Option<crate::chatgpt::PendingTranscript>,
 }
 
 struct ProcessorJob {
@@ -456,6 +458,7 @@ impl DictationWorker {
         let _capture = clip.take_capture_marker();
         let samples = clip.into_transcription_samples();
         crate::dictation::diagnostics::persist(&samples);
+        let chatgpt = crate::chatgpt::start_transcription(&samples);
         let recording = match target {
             TranscriptionTarget::Service => None,
             _ => crate::history::Recording::keep(&samples),
@@ -496,6 +499,7 @@ impl DictationWorker {
             recording,
             send_gate,
             stop_phrase,
+            chatgpt,
         }) {
             Ok(()) => {
                 state.next_sequence += 1;
@@ -851,6 +855,7 @@ fn run_inference_worker(
         let queue_ms = total_started.elapsed().as_millis();
         let inference_started = Instant::now();
         let audio_ms = job.audio_ms;
+        let chatgpt = job.chatgpt.take();
         let result = job.transcript.wait().map(|transcribed| {
             tracing::info!(
                 source = transcribed.source.label(),
@@ -859,7 +864,15 @@ fn run_inference_worker(
                 "transcribed dictation"
             );
             job.context.transcription_model = transcribed.model;
-            let raw = transcribed.text;
+            // ChatGPT's words win only when both heard speech, so silence
+            // never pastes words ChatGPT imagined.
+            let raw = match chatgpt {
+                Some(pending) if !transcribed.text.trim().is_empty() => pending
+                    .wait()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(transcribed.text),
+                _ => transcribed.text,
+            };
             // Labs › Stop phrase: the words that finished this capture never
             // reach the text, and a capture that was only the phrase reads as
             // empty.

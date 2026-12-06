@@ -188,6 +188,12 @@ pub enum ControlCli {
         #[command(subcommand)]
         command: CommandsCommand,
     },
+    /// Sign in to ChatGPT so dictations transcribe and clean up with it
+    /// (this fork).
+    Chatgpt {
+        #[command(subcommand)]
+        command: crate::chatgpt::ChatgptCommand,
+    },
     /// List the Labs features, or turn one on or off.
     Labs {
         #[command(subcommand)]
@@ -576,6 +582,7 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
                 crate::personal_commands::check_workspace().map(|report| println!("{report}"))
             }
         }),
+        ControlCli::Chatgpt { command } => report(crate::chatgpt::run(&command)),
         ControlCli::Labs { command } => report(crate::labs::run(command.as_ref())),
         ControlCli::Experiments { .. } => report(crate::labs::run_retired_experiments()),
         ControlCli::Annotate { command } => capture(command),
