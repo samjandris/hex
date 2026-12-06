@@ -12,7 +12,8 @@ nonisolated enum CleanupV3Asr: String, CaseIterable, Equatable, Sendable {
             self = .apple
         case .parakeetV2, .parakeetUltra:
             self = .parakeet
-        case .undecided:
+        // ChatGPT cleans its own transcript and never reaches the tagger.
+        case .undecided, .chatGPT:
             self = .qwen3
         }
     }
