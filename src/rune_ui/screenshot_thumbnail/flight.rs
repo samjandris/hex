@@ -8,18 +8,20 @@
 
 use crate::rune_hud::spring::{Spec, Spring};
 
-/// The way there: critically damped, so neither size nor place overshoots.
-pub(crate) const FLY: Spec = Spec::new(0.34, 0.0);
+/// The way in: `GLIDE` (critically damped, so neither size nor place overshoots).
+pub(crate) const FLY: Spec = Spec::new(0.32, 0.0);
+/// The way back out: `GLIDE_EXIT` (~20% shorter than entrance, per Kit motion).
+pub(crate) const FLY_OUT: Spec = Spec::new(0.26, 0.0);
 /// Its corner and shadow, a little ahead of its size, so it reads as
 /// lifting off the screen before it shrinks away from it.
-pub(crate) const LIFT: Spec = Spec::new(0.22, 0.0);
+pub(crate) const LIFT: Spec = Spec::new(0.20, 0.0);
 /// Within this many points of its target, and slower than [`REST_V`]
 /// points a second, it lands.
 const REST: f32 = 0.2;
 const REST_V: f32 = 4.0;
 /// The most time one step covers, so a stalled frame slows the flight
 /// rather than skipping it.
-const MAX_STEP: f64 = 1.0 / 20.0;
+const MAX_STEP: f64 = 1.0 / 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Flight {
@@ -35,6 +37,18 @@ impl Flight {
             rect: rect.map(Spring::at),
             lift: Spring::at(lift),
         }
+    }
+
+    /// Starts at `from` (`from_lift`) heading toward `to` (`to_lift`), so
+    /// `target()` names its destination and `resting()` stays false until it
+    /// arrives there.
+    pub(crate) fn from_to(from: [f32; 4], from_lift: f32, to: [f32; 4], to_lift: f32) -> Self {
+        let mut flight = Self::at(from, from_lift);
+        for (spring, target) in flight.rect.iter_mut().zip(to) {
+            spring.target = target;
+        }
+        flight.lift.target = to_lift;
+        flight
     }
 
     pub(crate) fn rect(&self) -> [f32; 4] {
@@ -54,9 +68,15 @@ impl Flight {
     /// Moves `dt` seconds toward `to`, `lift` off the screen; true while
     /// it's still moving.
     pub(crate) fn step(&mut self, to: [f32; 4], lift: f32, dt: f64) -> bool {
+        self.step_with(to, lift, FLY, dt)
+    }
+
+    /// Moves `dt` seconds toward `to` using `spec` for position/size; true
+    /// while it's still moving.
+    pub(crate) fn step_with(&mut self, to: [f32; 4], lift: f32, spec: Spec, dt: f64) -> bool {
         let dt = dt.clamp(0.0, MAX_STEP) as f32;
         for (spring, to) in self.rect.iter_mut().zip(to) {
-            spring.step_to(to, FLY, dt);
+            spring.step_to(to, spec, dt);
         }
         self.lift.step_to(lift, LIFT, dt);
         if self.resting() {

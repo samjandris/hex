@@ -38,23 +38,18 @@ pub(super) const REST_PX: f32 = CAPSULE.text_rail();
 /// as the time's last digit does from the right.
 pub(super) const REST_PL: f32 = REST_PX - FIELD_TUCK;
 pub(super) const FIELD_TUCK: f32 = 4.0;
-/// No red dot before the time: the live waveform already says it records.
-pub(super) const SHOWS_REC_DOT: bool = false;
-/// The dot and its gap before the time, when it shows.
-pub(super) const DOT_ROOM: f32 = if SHOWS_REC_DOT {
-    REC_DOT + METER_GAP
-} else {
-    0.0
-};
 /// Between the listening field and the time.
 pub(super) const METER_GAP: f32 = 6.0;
 /// "00:00" in `Paint::clock()` (13 pt tabular medium), reserved as an exact
 /// integer width so layout matches across macOS, Linux, and Windows.
 pub(super) const TIMER_TEXT_WIDTH: f32 = 38.0;
-/// `TIMER_TEXT_WIDTH` plus the recording dot and its gap before it.
-pub(super) const TIMER_WIDTH: f32 = TIMER_TEXT_WIDTH + DOT_ROOM;
-/// The recording dot before the elapsed time, a status dot's size.
-pub(super) const REC_DOT: f32 = 8.0;
+/// Extra width when `format_elapsed` steps from `MM:SS` to `H:MM:SS`
+/// (`0:00:00`: one tabular hour digit and a second colon).
+pub(super) const TIMER_HOUR_WIDTH: f32 = 12.0;
+pub(super) const TIMER_WIDTH: f32 = TIMER_TEXT_WIDTH;
+/// The fewest points the listening field is drawn across, used at rest beside
+/// a header notice so `"Microphone is silent"` and `"1:00:55"` fit whole.
+pub(super) const NOTICE_FIELD_WIDTH: f32 = 40.0;
 /// The open recording pill and the ready panel.
 pub(super) const PANEL_WIDTH: f32 = CAPSULE.panel_w;
 pub(super) const PANEL_RADIUS: f32 = CAPSULE.radius;
@@ -83,7 +78,8 @@ pub(super) const TITLE_LINES: usize = 3;
 pub(super) const TITLE_INSET: f32 = (ROW_HEIGHT - 20.) / 2.;
 pub(super) const RESULT_HEADER_MAX: f32 = REST_HEIGHT + TITLE_LINES as f32 * 20. + 2. * TITLE_INSET;
 pub(super) const SUMMARY_LINE: f32 = 19.5;
-/// One transparent window with room for the finished panel's longest summary.
+/// One transparent window with room for the finished panel's longest summary
+/// and a Labs › Meeting radar alert card beside the recording pill.
 pub(super) const RECORDING_WINDOW: (f32, f32) = (
     PANEL_WIDTH + 2.0 * CAPSULE_INSET,
     RESULT_HEADER_MAX
@@ -93,6 +89,7 @@ pub(super) const RECORDING_WINDOW: (f32, f32) = (
         + ROW_GAP
         + COPIES_HEIGHT
         + PANEL_PAD
+        + super::radar::WINDOW_EXTRA
         + 2.0 * CAPSULE_INSET,
 );
 /// The finished meeting's title and summary grow the panel on this.
@@ -114,3 +111,17 @@ pub(super) const WINDOW_MARGIN: f32 = 12.0;
 pub(super) const MENU_BAR: f32 = 28.0;
 /// Above the Dock.
 pub(super) const DOCK: f32 = 24.0;
+
+/// Formats a capsule's clock as `MM:SS` under an hour and `H:MM:SS` from one
+/// hour on (`1:00:55` instead of `60:55`).
+pub(super) fn format_elapsed(milliseconds: u64) -> String {
+    let total_seconds = milliseconds / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds / 60) % 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}

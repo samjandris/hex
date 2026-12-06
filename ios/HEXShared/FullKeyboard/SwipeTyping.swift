@@ -26,10 +26,29 @@ final class SwipeTyping {
     struct Stroke {
         var points: [CGPoint] = []
         var times: [TimeInterval] = []
+        var wasMidWord = false
 
         mutating func add(_ point: CGPoint, at time: TimeInterval) {
+            let clamped = max(time, times.last ?? time)
+            if points.count >= 2 {
+                let anchor = points[points.count - 2]
+                let prev = points[points.count - 1]
+                if hypot(prev.x - anchor.x, prev.y - anchor.y) < 0.05,
+                   hypot(point.x - anchor.x, point.y - anchor.y) < 0.05 {
+                    points[points.count - 1] = point
+                    times[times.count - 1] = clamped
+                    return
+                }
+            }
             points.append(point)
-            times.append(time)
+            times.append(clamped)
+        }
+
+        func acceptsCoalesced(_ point: CGPoint, at time: TimeInterval) -> Bool {
+            guard let lastTime = times.last, let lastPoint = points.last else { return true }
+            if time < lastTime { return false }
+            if time == lastTime, hypot(point.x - lastPoint.x, point.y - lastPoint.y) < 0.05 { return false }
+            return true
         }
     }
 
@@ -83,7 +102,7 @@ final class SwipeTyping {
         guard revision != ownWordsRevision else { return }
         ownWordsRevision = revision
         let model = decoder.model
-        decoder.neverSuggest = TypingDecoder.NeverSuggest(
+        let blocked = TypingDecoder.NeverSuggest(
             autocorrect.offensiveWords.blocked(allowSwearing: autocorrect.allowsSwearing), model: model
         )
         var extra = SwipeDecoder.ExtraWords()
@@ -91,7 +110,7 @@ final class SwipeTyping {
             extra.add(AutocorrectEngine.englishContractions, cost: { SwipeDecoder.costOfContraction($0) }, model: model, contractions: true)
         }
         extra.add(autocorrect.ownWords, cost: SwipeDecoder.ownWordCost, model: model)
-        decoder.extraWords = extra
+        decoder.configureWords(neverSuggest: blocked, extraWords: extra)
     }
 
     // MARK: - Touches (from `KeyboardKeyPlaneView`)
@@ -107,8 +126,23 @@ final class SwipeTyping {
     func began(id: Int, at point: CGPoint, time: TimeInterval? = nil) {
         guard engine.allowsSwipes, let touch = engine.touches[id], !touch.committed,
               touch.key.character?.first?.isLetter == true else { return }
-        var stroke = Stroke()
+        var stroke = Stroke(wasMidWord: engine.isMidTappedWord)
         stroke.add(point, at: time ?? clock())
+        pending[id] = stroke
+    }
+
+    /// Records intermediate 240 Hz coalesced sub-frame samples into the active or pending
+    /// swipe stroke so fast corners and double-letter loops aren't clipped to frame rate.
+    func recordCoalesced(id: Int, point: CGPoint, time: TimeInterval) {
+        if var swipe = active, swipe.id == id {
+            guard swipe.stroke.acceptsCoalesced(point, at: time) else { return }
+            swipe.stroke.add(point, at: time)
+            active = swipe
+            trail.appendCoalesced(point)
+            return
+        }
+        guard var stroke = pending[id], stroke.acceptsCoalesced(point, at: time) else { return }
+        stroke.add(point, at: time)
         pending[id] = stroke
     }
 
@@ -124,8 +158,17 @@ final class SwipeTyping {
         guard var stroke = pending[id] else { return false }
         stroke.add(point, at: time ?? clock())
         pending[id] = stroke
-        guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > threshold,
-              let touch = engine.touches[id], !touch.committed, engine.activeAccentMenu == nil,
+        // A touch the keys moved off a character key (row 2 slid onto the space bar) can no
+        // longer become a swipe: forget the stroke rather than read its letters as a word.
+        // A punctuation mark or digit under the finger is still a character key: a swipe that
+        // crosses one before it has gone a key's pitch keeps its stroke and promotes as before.
+        guard let touch = engine.touches[id], touch.key.character != nil else {
+            pending[id] = nil
+            return false
+        }
+        let promotionThreshold = stroke.wasMidWord ? threshold * 1.35 : threshold
+        guard let first = stroke.points.first, hypot(point.x - first.x, point.y - first.y) > promotionThreshold,
+              !touch.committed, engine.activeAccentMenu == nil,
               touch.flick == nil, engine.allowsSwipes else { return false }
         pending[id] = nil
         syncWords()
@@ -179,23 +222,94 @@ final class SwipeTyping {
         trail.fade()
         let started = clock()
         let layout = engine.layout
+        // A thumb that began low on row 2 and slid down onto the space bar meant a space, not a
+        // word the stroke's letters spell: type it as a tap on the space bar would.
+        if let last = rowTwoSpaceRescue(stroke, layout: layout) {
+            let elapsed = clock() - started
+            lastDecodeTime = elapsed
+            engine.endSwipe(typing: [], points: stroke.points.count, decodeTime: elapsed)
+            engine.commitRescuedSwipeTap(id: id, at: last)
+            return
+        }
         let candidates = decoder.decode(
             stroke.points.map(layout.joinedForSwipe), times: stroke.times, keys: engine.swipeKeys,
-            previous: engine.swipePreviousWord, limit: 8
+            previous: engine.swipePreviousWord, startsSentence: engine.swipeStartsSentence, limit: 8
         )
-        let words = engine.autocorrect.readingsOfferingOwnCapitals(ranked(candidates), capsLock: engine.shift.state == .locked, model: model)
+        let scored = rankedCandidates(candidates)
+        let words = engine.autocorrect.readingsOfferingOwnCapitals(scored.map(\.text), capsLock: engine.shift.state == .locked, model: model)
         let elapsed = clock() - started
         lastDecodeTime = elapsed
         if let letter = slidTapLetter(stroke), let start = stroke.points.first,
-           words.first.map({ !Self.word($0, startsAndEndsWith: letter) }) ?? true {
+           !words.prefix(2).contains(where: { Self.word($0, startsAndEndsWith: letter) }) {
             // A tap that slid: its letter goes in as a tap's would, after the space a swiped
             // word before it keeps pending and with the capital shift gives it.
             engine.endSwipe(typing: [], points: stroke.points.count, decodeTime: elapsed)
-            engine.touchBegan(id: id, at: start)
-            engine.touchEnded(id: id, at: start)
+            engine.commitRescuedSwipeTap(id: id, at: start)
             return
         }
-        engine.endSwipe(typing: words, points: stroke.points.count, decodeTime: elapsed)
+        if isMicroRoll(stroke, layout: layout), let start = stroke.points.first,
+           stroke.wasMidWord || words.first.map(isRareMicroRollWord) == true {
+            // Mid-word, any two-key micro-roll (even common words like "as", "in", "on", "to")
+            // is a fast thumb roll off a letter tap; at a word boundary, rare readings rescue too.
+            engine.endSwipe(typing: [], points: stroke.points.count, decodeTime: elapsed)
+            engine.commitRescuedSwipeTap(id: id, at: start)
+            return
+        }
+        engine.endSwipe(typing: words, points: stroke.points.count, decodeTime: elapsed,
+                        topScore: scored.first.map { -$0.cost },
+                        margin: scored.count > 1 ? scored[1].cost - scored[0].cost : nil)
+    }
+
+    /// The last point of a row-2 to space-bar downward stroke, or nil for any other swipe.
+    private func rowTwoSpaceRescue(_ stroke: Stroke, layout: KeyboardLayout) -> CGPoint? {
+        guard let first = stroke.points.first, let last = stroke.points.last,
+              let down = layout.hitTest(first), down.row == 2,
+              down.character?.first?.isLetter == true,
+              layout.hitTest(last)?.kind == .space else { return nil }
+        let dx = last.x - first.x
+        let dy = last.y - first.y
+        guard dy > 0, dy > abs(dx), distinctLetterKeys(stroke, layout: layout).count <= 2 else { return nil }
+        return last
+    }
+
+    /// Up to this many letter keys under a short stroke before it is a thumb roll.
+    private static let microRollKeyReach = 2
+    /// Nats above which a short stroke's reading is rare enough to be a micro-roll's junk.
+    /// "we" (5.9) and "as" (5.0) stay; "re" (9.0) and "jk" (12.0) do not.
+    private static let microRollCommonCost = 8.5
+    /// Everyday two-key words the model itself finds costly ("ok" is 10.0 nats): prose
+    /// still, never a roll's junk.
+    private static let microRollEverydayWords: Set<String> = ["ok"]
+
+    private func distinctLetterKeys(_ stroke: Stroke, layout: KeyboardLayout) -> Set<String> {
+        Set(stroke.points.compactMap { point in
+            guard let key = layout.hitTest(point), key.character?.first?.isLetter == true else { return nil }
+            return key.character
+        })
+    }
+
+    /// A short, quick stroke across one or two letters: the shape a thumb makes rolling off a
+    /// key, not the deliberate path through a word's letters.
+    private func isMicroRoll(_ stroke: Stroke, layout: KeyboardLayout) -> Bool {
+        guard distinctLetterKeys(stroke, layout: layout).count <= Self.microRollKeyReach,
+              let first = stroke.times.first, let last = stroke.times.last, last >= first,
+              last - first < 0.18, let start = stroke.points.first else { return false }
+        var length: CGFloat = 0
+        var previous = start
+        for point in stroke.points.dropFirst() {
+            length += hypot(point.x - previous.x, point.y - previous.y)
+            previous = point
+        }
+        return length < threshold * 1.6
+    }
+
+    /// Whether a micro-roll's reading is junk rather than common prose. Your own words stay.
+    private func isRareMicroRollWord(_ word: String) -> Bool {
+        let lower = word.lowercased()
+        if Self.microRollEverydayWords.contains(lower) { return false }
+        if engine.autocorrect.ownWords.contains(where: { $0.lowercased() == lower }) { return false }
+        guard let index = model.index(of: lower) else { return true }
+        return model.unigramCost(index) > Self.microRollCommonCost
     }
 
     /// How far (key pitches) a swipe may go from where it went down and still be a tap
@@ -226,6 +340,10 @@ final class SwipeTyping {
 
     /// The readings best first once a rare name or abbreviation costs `nameCost` more.
     func ranked(_ candidates: [SwipeDecoder.Candidate]) -> [String] {
+        rankedCandidates(candidates).map(\.text)
+    }
+
+    private func rankedCandidates(_ candidates: [SwipeDecoder.Candidate]) -> [SwipeDecoder.Candidate] {
         let model = decoder.model
         func rareName(_ text: String) -> Bool {
             guard model.language != KeyboardLanguage.english.rawValue, engine.swipeReadsAsName(text) else { return false }
@@ -235,7 +353,7 @@ final class SwipeTyping {
             .map { ($0.text, $0.cost + (rareName($0.text) ? nameCost : 0)) }
             .enumerated()
             .sorted { $0.element.1 != $1.element.1 ? $0.element.1 < $1.element.1 : $0.offset < $1.offset }
-            .map(\.element.0)
+            .map { SwipeDecoder.Candidate(text: $0.element.0, cost: $0.element.1) }
     }
 
     // MARK: - The word so far
@@ -248,10 +366,10 @@ final class SwipeTyping {
         guard now - lastPreviewAt >= Self.previewInterval else { return }
         previewInFlight = true
         lastPreviewAt = now
-        let decoder = decoder, keys = engine.swipeKeys, previous = engine.swipePreviousWord
+        let decoder = decoder, keys = engine.swipeKeys, previous = engine.swipePreviousWord, startsSentence = engine.swipeStartsSentence
         let points = swipe.stroke.points.map(engine.layout.joinedForSwipe), times = swipe.stroke.times, generation = generation
         Self.previewQueue.async { [weak self] in
-            let candidates = decoder.decode(points, times: times, keys: keys, previous: previous, limit: 3)
+            let candidates = decoder.decode(points, times: times, keys: keys, previous: previous, startsSentence: startsSentence, limit: 3)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -356,6 +474,10 @@ final class SwipeTrailView: UIView {
             self.link = link
         }
         redraw()
+    }
+
+    func appendCoalesced(_ point: CGPoint) {
+        points.append((point, clock()))
     }
 
     func add(_ point: CGPoint) {

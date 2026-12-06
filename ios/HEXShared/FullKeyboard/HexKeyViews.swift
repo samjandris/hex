@@ -140,7 +140,8 @@ final class HexKeyControl: UIControl {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let cap = keycapFrame == .zero ? bounds : keycapFrame
         // In the strip the mark sits on the suggestions' line, as tall as fits evenly around it
-        // there (19 pt, or less where the line leaves less room), and so does its pressed chip.
+        // there (27 pt, the height of iOS's globe and dictation glyphs below the keyboard, or less
+        // where the line leaves less room), and so does its pressed chip.
         let markMidY = inStrip ? (markCenterY ?? cap.midY) : cap.midY
         let room = inStrip ? 2 * min(markMidY - cap.minY, cap.maxY - markMidY) : cap.height
         if !inStrip {
@@ -156,7 +157,7 @@ final class HexKeyControl: UIControl {
             let chip = CGRect(x: cap.minX, y: markMidY - room / 2, width: cap.width, height: room)
             UIBezierPath(roundedRect: chip, cornerRadius: room / 2).fill()
         }
-        let markSize: CGFloat = inStrip ? min(19, room) : min(19, cap.height * 0.56)
+        let markSize: CGFloat = inStrip ? min(27, room) : min(19, cap.height * 0.56)
         let markRect = CGRect(x: cap.midX - markSize / 2, y: markMidY - markSize / 2, width: markSize, height: markSize)
         if isWarm {
             HexMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: palette.warmCore)
@@ -224,7 +225,13 @@ enum StripMotion {
     /// ✕, ✓ and the Hex key start this much smaller and grow into place as they fade in.
     static let controlScale: CGFloat = 0.86
 
-    @MainActor static var reduced: Bool { UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion }
+    /// Settings › Keyboard › Animate suggestions, as the keyboard last synced it
+    /// (`FullKeyboardView.syncSettings`): off, everything here fades as under Reduce Motion.
+    @MainActor static var animatesSuggestions = true
+
+    @MainActor static var reduced: Bool {
+        !animatesSuggestions || UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
+    }
 
     /// A no-bounce spring. Durations stretch with `--motion-slow` through the window's layer
     /// speed; UIKit counts delays in real time, so those are stretched here. `fresh`: the values
@@ -253,10 +260,8 @@ final class HexKeyRecordingPanel: UIView {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { applyPalette() } } }
     var onDone: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCycleStyle: (() -> Void)?
 
     let scope: DotScopeHostView
-    private let styleButton = UIButton(type: .custom)
     private let well = UIView()
     private let cancelButton = PanelKeyButton()
     private let doneButton = PanelKeyButton()
@@ -269,6 +274,9 @@ final class HexKeyRecordingPanel: UIView {
     var metrics = KeyboardMetrics.portrait { didSet { setNeedsLayout() } }
     /// The Hex key sits on the left (Settings › Keyboard › Hex key): ✓ and ✕ lead.
     var hexOnLeading = false { didSet { if hexOnLeading != oldValue { setNeedsLayout() } } }
+    /// The x's a live dictation keeps to on the split keyboard (`KeyboardLayout.liveColumn`):
+    /// the well, ✕ and ✓ stay between them. nil: the keys' own edges.
+    var column: ClosedRange<CGFloat>? { didSet { if column != oldValue { setNeedsLayout() } } }
 
     init(loudness: @escaping () -> Float) {
         var tuning = DotScopeTuning.bar(leadingInset: 0, trailingInset: 0, fade: 24, spacing: 2.7)
@@ -283,11 +291,6 @@ final class HexKeyRecordingPanel: UIView {
         scope.reduceMotion = StripMotion.reduced
         scope.hostFades = true
         scope.useDemoVoice = ProcessInfo.processInfo.arguments.contains("--snap-state")
-
-        styleButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        styleButton.semanticContentAttribute = .forceRightToLeft
-        styleButton.addTarget(self, action: #selector(cycleStyle), for: .touchUpInside)
-        styleButton.accessibilityHint = "Changes the dictation style"
 
         well.layer.cornerRadius = 20
         well.layer.cornerCurve = .continuous
@@ -305,7 +308,7 @@ final class HexKeyRecordingPanel: UIView {
         doneSpinner.hidesWhenStopped = true
         doneSpinner.color = palette.keyText
         doneSpinner.isUserInteractionEnabled = false
-        for view in [styleButton, well, cancelButton, doneButton, doneSpinner] {
+        for view in [well, cancelButton, doneButton, doneSpinner] {
             addSubview(view)
         }
         applyPalette()
@@ -319,7 +322,8 @@ final class HexKeyRecordingPanel: UIView {
         scope.tearDown()
     }
 
-    func update(phase: DotScopePhase, style: DictationStyle) {
+    func update(phase: DotScopePhase, style _: DictationStyle = .polished) {
+        guard phase != currentPhase else { return }
         let wasShowingSpinner = showsSpinner
         let firstUpdate = currentPhase == nil
         currentPhase = phase
@@ -350,15 +354,6 @@ final class HexKeyRecordingPanel: UIView {
         } else {
             doneButton.symbol = showsSpinner ? nil : "checkmark"
         }
-        let config = UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        styleButton.setImage(
-            UIImage(systemName: "chevron.down", withConfiguration: config)?
-                .withTintColor(palette.textMuted, renderingMode: .alwaysOriginal),
-            for: .normal
-        )
-        styleButton.setTitle(style.label + " ", for: .normal)
-        styleButton.accessibilityLabel = "Style: \(style.label)"
-        setNeedsLayout()
     }
 
     /// ✕ and ✓ at rest (shown), or gone: ✓ a little smaller in the Hex key's spot, and ✕ tucked
@@ -424,7 +419,6 @@ final class HexKeyRecordingPanel: UIView {
     }
 
     private func applyPalette() {
-        styleButton.setTitleColor(palette.textMuted, for: .normal)
         scope.isDark = palette.isDark
         cancelButton.palette = palette
         doneButton.palette = palette
@@ -434,8 +428,8 @@ final class HexKeyRecordingPanel: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let innerLeft = horizontalInset + metrics.side
-        let innerRight = bounds.width - horizontalInset - metrics.side
+        let innerLeft = column?.lowerBound ?? horizontalInset + metrics.side
+        let innerRight = column?.upperBound ?? bounds.width - horizontalInset - metrics.side
         // The strip's pill height, as far below its top as its pills are (on the words' line).
         let rowH = metrics.stripPillHeight
         let rowY = metrics.stripInset
@@ -458,8 +452,6 @@ final class HexKeyRecordingPanel: UIView {
         }
         doneSpinner.center = CGPoint(x: doneRect.midX, y: doneRect.midY)
 
-        // No room for the style chip in the strip; the Hex key's menu sets the style.
-        styleButton.isHidden = true
         let wellLeft = hexOnLeading ? cancelRect.maxX + 6 : innerLeft
         let wellRight = hexOnLeading ? innerRight : cancelRect.minX - 6
         well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
@@ -468,7 +460,6 @@ final class HexKeyRecordingPanel: UIView {
 
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
-    @objc private func cycleStyle() { onCycleStyle?() }
 
     func debugMotionSample() -> [String: Double] {
         func layer(_ view: UIView) -> CALayer { view.layer.presentation() ?? view.layer }

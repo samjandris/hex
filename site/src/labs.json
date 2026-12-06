@@ -52,41 +52,6 @@
     },
     {
       "added": "2026-10-30",
-      "group": "meetings",
-      "groupTitle": "Meetings",
-      "id": "live-chapters",
-      "oses": [
-        "macos",
-        "windows",
-        "linux"
-      ],
-      "summary": "Split a meeting's text into chapters while it records",
-      "title": "Live chapters"
-    },
-    {
-      "added": "2026-11-12",
-      "group": "dictation",
-      "groupTitle": "Dictation",
-      "id": "screen-vocabulary",
-      "oses": [
-        "macos"
-      ],
-      "summary": "Names in the window you're dictating into help Hex spell them. Never saved",
-      "title": "Words on screen"
-    },
-    {
-      "added": "2026-11-21",
-      "group": "dictation",
-      "groupTitle": "Dictation",
-      "id": "learn-from-corrections",
-      "oses": [
-        "macos"
-      ],
-      "summary": "When you fix a name in text Hex just pasted, Hex adds the corrected spelling to Vocabulary. It watches only that field, for up to 5 minutes, and never sends it anywhere.",
-      "title": "Learn from corrections"
-    },
-    {
-      "added": "2026-10-30",
       "group": "output",
       "groupTitle": "Output",
       "id": "terminal-paste",
@@ -266,15 +231,15 @@
       "title": "Neutral voice"
     },
     {
-      "added": "2026-11-26",
+      "added": "2026-11-30",
       "group": "output",
       "groupTitle": "Output",
-      "id": "clean-up-what-i-say",
+      "id": "prompt-rewrite",
       "oses": [
         "macos"
       ],
-      "summary": "Remove ums, repeats, and things you correct out loud from English dictations, with a small model on this Mac that never adds a word",
-      "title": "Clean up what I say"
+      "summary": "Turn dictations in chosen modes into a short prompt for coding agents on this Mac: the goal first, then constraints, done when, and open questions as lists",
+      "title": "Rewrite as a prompt"
     },
     {
       "added": "2026-10-31",
@@ -625,30 +590,6 @@
       "title": "Annotate on GNOME"
     },
     {
-      "added": "2026-11-06",
-      "group": "meetings",
-      "groupTitle": "Meetings",
-      "id": "meeting-import",
-      "oses": [
-        "macos"
-      ],
-      "summary": "Add an audio file to Meetings and turn it into text on this Mac",
-      "title": "Import audio"
-    },
-    {
-      "added": "2026-11-23",
-      "group": "meetings",
-      "groupTitle": "Meetings",
-      "id": "transcript-edits",
-      "oses": [
-        "macos",
-        "windows",
-        "linux"
-      ],
-      "summary": "Select lines in a saved meeting transcript and delete them. Summaries, copies, and the Markdown file use what's left",
-      "title": "Delete transcript lines"
-    },
-    {
       "added": "2026-11-07",
       "group": "shortcuts",
       "groupTitle": "Shortcuts",
@@ -842,6 +783,19 @@
       "title": "Modes editor"
     },
     {
+      "added": "2026-12-01",
+      "group": "output",
+      "groupTitle": "Output",
+      "id": "skip-short-rewrites",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Short dictations paste without the OpenCode rewrite, under a word count you set per mode",
+      "title": "Paste short dictations fast"
+    },
+    {
       "added": "2026-11-13",
       "group": "models",
       "groupTitle": "Models",
@@ -1000,6 +954,19 @@
       "title": "Choose meeting audio"
     },
     {
+      "added": "2026-12-04",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "meeting-api-status",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Apps that use Hex's local API can read a recording meeting's microphone and system audio levels, and how far its transcript has got",
+      "title": "Meeting status in the API"
+    },
+    {
       "added": "2026-11-25",
       "group": "dictation",
       "groupTitle": "Dictation",
@@ -1024,15 +991,133 @@
       "title": "Middle mouse dictation"
     },
     {
-      "added": "2026-11-27",
+      "added": "2026-11-30",
       "group": "meetings",
       "groupTitle": "Meetings",
-      "id": "speaker-names",
+      "id": "hide-meeting-menu-bar-timer",
       "oses": [
         "macos"
       ],
-      "summary": "Read who is speaking from Slack huddles to name remote speakers in meeting transcripts",
-      "title": "Speaker names"
+      "summary": "Show only Hex's recording icon in the menu bar while a meeting records, without the elapsed time beside it",
+      "title": "Hide meeting timer in menu bar"
+    },
+    {
+      "added": "2026-11-30",
+      "group": "shortcuts",
+      "groupTitle": "Shortcuts",
+      "id": "dictation-menu",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Add Start Dictation to the menu bar, for when the shortcut doesn't reach Hex",
+      "title": "Dictate from menu bar"
+    },
+    {
+      "added": "2026-11-30",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "liquid-glass-hud",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Give the dictation HUD and Hex's floating panels a smoked Liquid Glass shell, and a hover button to lock or finish dictation",
+      "title": "Liquid Glass HUD"
+    },
+    {
+      "added": "2026-12-02",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "meeting-shortcut",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Start or stop recording a meeting with a keyboard shortcut",
+      "title": "Meeting shortcut"
+    },
+    {
+      "added": "2026-12-02",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "classic-indicator",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Show Hex's classic slim red recording bar instead of the dot indicator",
+      "title": "Classic indicator"
+    },
+    {
+      "added": "2026-12-04",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "rise-and-fall-sounds",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Add Rise and fall to Sounds: a rising start and a lower, falling stop",
+      "title": "Rise and fall sounds"
+    },
+    {
+      "added": "2026-12-03",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "meet-app-speaker-names",
+      "oses": [
+        "windows"
+      ],
+      "summary": "Name remote speakers in calls you take in the installed Google Meet app, from who its window shows speaking",
+      "title": "Google Meet speaker names"
+    },
+    {
+      "added": "2026-12-03",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "keep-bluetooth-mic-warm",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Keep a Bluetooth headset's microphone open between dictations so recording starts right away. Headset audio stays in call quality while it's open.",
+      "title": "Keep Bluetooth microphone warm"
+    },
+    {
+      "added": "2026-12-03",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "airpods-direct-capture",
+      "oses": [
+        "linux"
+      ],
+      "summary": "Use your AirPods microphone directly over Bluetooth without switching headphones into call-quality audio.",
+      "title": "AirPods direct microphone"
+    },
+    {
+      "added": "2026-12-04",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "airpods-stereo",
+      "oses": [
+        "macos"
+      ],
+      "summary": "Keep supported AirPods in 48 kHz stereo with faster mic startup while dictating",
+      "title": "Keep AirPods in stereo"
+    },
+    {
+      "added": "2026-12-04",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "meeting-lifecycle-events",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Let apps on this computer see which meeting Hex is recording and when it starts, stops, or fails",
+      "title": "Meeting events for other apps"
     }
   ]
 }

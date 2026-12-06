@@ -30,12 +30,13 @@ const INNER_RADIUS: f32 = RADIUS - PAD;
 /// The open Send to… list.
 const LIST_W: f32 = 320.0;
 const ROW_H: f32 = 32.0;
-/// Crisp pop-in and quick exit. Reduce Motion fades.
-const ENTER: Spring = Spring::new(0.22, 0.08);
-const LEAVE: Spring = Spring::new(0.15, 0.0);
+/// Calm critically-damped entrance (`SETTLE`) and faster exit (`SNAP_EXIT`).
+/// Reduce Motion fades.
+const ENTER: Spring = Spring::new(0.28, 0.0);
+const LEAVE: Spring = Spring::new(0.20, 0.0);
 const REDUCED: Spring =
     crate::rune_ui::capture_capsule::tuning::spring(crate::rune_hud::spring::REDUCED_FADE);
-/// How small it grows from.
+/// How small it grows from when opened directly (without a card zoom).
 const ENTER_SCALE: f32 = 0.96;
 
 /// The type of a text mark, `size` points.
@@ -101,7 +102,11 @@ pub(crate) fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
     for shadow in &k.elevation.overlay {
         panel = panel.box_shadow(*shadow);
     }
-    let travel = if cx.is_reduced_motion() {
+    // When zooming from a card, `zoom::chrome` is the single authority for the
+    // panel's opacity reveal so no competing scale/opacity transition fights it.
+    let travel = if s.zoom.is_some() && !cx.is_reduced_motion() {
+        Transition::none()
+    } else if cx.is_reduced_motion() {
         Transition::opacity().springs(SpringPair::new(REDUCED, REDUCED))
     } else {
         Transition::opacity()
@@ -178,7 +183,7 @@ fn canvas_el(p: Paint, s: &Editor, shot: &Shot, layout: Layout) -> El {
     if let Some(player) = s
         .clip
         .as_ref()
-        .filter(|c| c.live)
+        .filter(|c| c.live && !s.zooming())
         .and_then(|c| c.player.as_ref())
     {
         image = image.child(
@@ -314,6 +319,14 @@ fn toolbar(p: Paint, s: &Editor, w: f32) -> El {
             Button::new(tr("Retry"))
                 .variant(ButtonVariant::Ghost)
                 .on_press_tx(|s: &mut Editor, tx| s.retry(tx)),
+        ));
+    }
+    if cfg!(target_os = "macos") && s.clip.is_none() && crate::app_settings::capture_on_now() {
+        bar = bar.child(push(
+            k,
+            Button::new(tr("Annotate"))
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(|s: &mut Editor, tx| s.annotate(tx)),
         ));
     }
     // A recording's size is picked beside it, so its save says what it does.
@@ -465,6 +478,8 @@ fn words_el(p: Paint, s: &Editor, layout: Layout) -> El {
         text(&s.words).color(p.text())
     } else if let Some(status) = status {
         text(status).color(p.muted())
+    } else if cfg!(target_os = "macos") {
+        text(tr("Talk over it")).color(p.faint())
     } else {
         text(tr("Hold your dictation shortcut to talk over it")).color(p.faint())
     };

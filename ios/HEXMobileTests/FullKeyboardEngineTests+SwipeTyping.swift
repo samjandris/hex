@@ -4,15 +4,15 @@ import XCTest
 
 extension FullKeyboardEngineTests {
     /// Hex's vocabulary list reaches Swipe typing: a word no dictionary or model has
-    /// ("kubectl") is swiped once it's in the list.
+    /// ("zephyrterm") is swiped once it's in the list.
     func testSwipeTypesYourVocabularyWords() throws {
         let (before, beforePlane) = try swipeKeyboard()
-        swipe("kubectl", on: beforePlane)
-        XCTAssertNotEqual(before.text, "kubectl", "not a word Swipe typing knows")
+        swipe("zephyrterm", on: beforePlane)
+        XCTAssertNotEqual(before.text, "zephyrterm", "not a word Swipe typing knows")
         let (field, plane) = try swipeKeyboard()
-        plane.engine.autocorrect.setVocabulary(["kubectl"])
-        swipe("kubectl", on: plane)
-        XCTAssertEqual(field.text, "kubectl")
+        plane.engine.autocorrect.setVocabulary(["zephyrterm"])
+        swipe("zephyrterm", on: plane)
+        XCTAssertEqual(field.text, "zephyrterm")
     }
 
     /// Record typing logs: a word of someone's own in capitals took a swiped word's place.
@@ -525,6 +525,147 @@ extension FullKeyboardEngineTests {
         tap(.shift, on: keys)
         swipe("hello", on: keys)
         XCTAssertEqual(sentence.text, "Great. thanks Hello", "shift still capitalises")
+    }
+
+    /// A swipe that began low on row 2 and slid down onto the space bar is a space, not the
+    /// letters the path crossed.
+    func testASwipeDownFromRowTwoOntoSpaceTypesASpace() throws {
+        let (field, plane) = try swipeKeyboard()
+        let n = plane.engine.layout.key(.character("n"))!
+        let space = plane.engine.layout.key(.space)!
+        let start = CGPoint(x: n.frame.midX, y: n.frame.midY + 5)
+        let end = CGPoint(x: start.x, y: space.frame.maxY - 4)
+        plane.began(id: 50, sample: sample(start))
+        plane.moved(id: 50, sample: sample(end))
+        XCTAssertFalse(plane.swipe?.isSwiping == true, "retargets directly to space without flashing a swipe trail")
+        XCTAssertEqual(plane.engine.touches[50]?.key.kind, .space)
+        plane.ended(id: 50, sample: sample(end))
+        XCTAssertEqual(field.text, " ")
+    }
+
+    /// Settings › Labs › Dvorak punctuation: p's left neighbour on row 1 is `.`, so a swipe
+    /// to "past" crosses that key's hit frame before it has gone a key's pitch. A punctuation
+    /// mark under the finger is still a character key: the swipe keeps its stroke and promotes,
+    /// rather than being forgotten as a slide onto the space bar is.
+    func testASwipeAcrossDvorakPunctuationStillPromotes() throws {
+        engine.width = 402
+        engine.letterLayout = .dvorak
+        engine.dvorakPunctuation = true
+        XCTAssertTrue(engine.layout.hasDvorakPunctuationRow)
+        let plane = KeyboardKeyPlaneView(engine: engine)
+        plane.swipe = SwipeTyping(engine: engine, model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+
+        let p = try XCTUnwrap(engine.layout.key(.character("p")))
+        let period = try XCTUnwrap(engine.layout.key(.character(".")))
+        let cushion = FullKeyboardEngine.characterBorderCushion
+        let start = CGPoint(x: p.frame.midX, y: p.frame.midY)
+        let overPeriod = CGPoint(x: p.hitFrame.minX - cushion - 0.5, y: p.frame.midY)
+        XCTAssertTrue(period.hitFrame.contains(overPeriod))
+        XCTAssertLessThan(hypot(overPeriod.x - start.x, overPeriod.y - start.y), engine.layout.swipePitch,
+                          "the period crossing sits inside the first pitch")
+
+        plane.began(id: 50, sample: sample(start))
+        plane.moved(id: 50, sample: sample(overPeriod))
+        XCTAssertEqual(engine.touches[50]?.key.kind, .character("."), "the finger is over the period")
+        XCTAssertFalse(plane.swipe?.isSwiping == true, "not yet a key's pitch from p")
+
+        let tail = SwipePath.through("ast", keys: engine.swipeKeys)
+        for point in tail {
+            plane.moved(id: 50, sample: sample(point))
+        }
+        XCTAssertTrue(plane.swipe?.isSwiping == true, "the period did not forget the stroke")
+        plane.ended(id: 50, sample: sample(tail[tail.count - 1]))
+        XCTAssertEqual(target.text, "past")
+    }
+
+    /// A quick two-key roll over adjacent letters is not a swipe: it types the letter it began
+    /// on rather than a rare reading, while a common two-key word still swipes.
+    func testAShortMicroRollTypesItsStartingLetter() throws {
+        for (from, to) in [("j", "k"), ("r", "e")] {
+            let (field, plane) = try swipeKeyboard()
+            let first = plane.engine.layout.key(.character(from))!
+            let second = plane.engine.layout.key(.character(to))!
+            let start = CGPoint(x: first.frame.midX, y: first.frame.midY)
+            let direction: CGFloat = second.frame.midX >= first.frame.midX ? 1 : -1
+            let end = CGPoint(x: second.frame.midX + direction * 2, y: second.frame.midY)
+            let steps = 12
+            let points = (0...steps).map { index -> CGPoint in
+                let t = CGFloat(index) / CGFloat(steps)
+                return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            }
+            swipe(points: points, on: plane)
+            XCTAssertEqual(field.text, from, "a micro-roll is the key it landed on")
+        }
+    }
+
+    /// Common two-key words still swipe: their readings are prose, not a roll's junk.
+    func testCommonTwoKeyWordsStillSwipe() throws {
+        for word in ["we", "as", "ok"] {
+            let (field, plane) = try swipeKeyboard()
+            let first = plane.engine.layout.key(.character(String(word.first!)))!
+            let last = plane.engine.layout.key(.character(String(word.last!)))!
+            let start = CGPoint(x: first.frame.midX, y: first.frame.midY)
+            let end = CGPoint(x: last.frame.midX + 2, y: last.frame.midY)
+            let steps = 12
+            let points = (0...steps).map { index -> CGPoint in
+                let t = CGFloat(index) / CGFloat(steps)
+                return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            }
+            swipe(points: points, on: plane)
+            XCTAssertEqual(field.text, word, word)
+        }
+    }
+
+    func testMidWordMicroRollRescuesCommonTwoKeyWordsWithoutDoubleLoggingTapOffsets() throws {
+        let (field, plane) = try swipeKeyboard()
+        let journalDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hex-journal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: journalDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: journalDir) }
+        let journalSettings = TypingJournalSettings(defaults: defaults)
+        journalSettings.isEnabled = true
+        let journal = TypingJournal(directory: journalDir, settings: journalSettings)
+        plane.engine.journal = journal
+
+        tap(.character("w"), on: plane, id: 1)
+        tap(.character("h"), on: plane, id: 2)
+        XCTAssertEqual(field.text, "wh")
+
+        let a = try XCTUnwrap(plane.engine.layout.key(.character("a")))
+        let s = try XCTUnwrap(plane.engine.layout.key(.character("s")))
+        let start = CGPoint(x: a.frame.midX, y: a.frame.midY)
+        // Roll 1.45 pitches across "a" -> "s" in 80 ms so even past the raised 1.35x mid-word
+        // promotion threshold, "as" (unigram cost ~5.0) is rescued back to a tap on "a".
+        let end = CGPoint(x: start.x + plane.engine.layout.swipePitch * 1.45, y: s.frame.midY)
+        let steps = 8
+        for i in 0...steps {
+            let frac = CGFloat(i) / CGFloat(steps)
+            let pt = CGPoint(x: start.x + (end.x - start.x) * frac, y: start.y + (end.y - start.y) * frac)
+            let t = 10.0 + 0.08 * Double(frac)
+            let s = TypingLogTouchSample(point: pt, timestamp: t)
+            if i == 0 {
+                plane.began(id: 3, sample: s)
+            } else if i < steps {
+                plane.moved(id: 3, sample: s)
+            } else {
+                plane.ended(id: 3, sample: s)
+            }
+        }
+        tap(.character("t"), on: plane, id: 4)
+        XCTAssertEqual(field.text, "what", "mid-word thumb roll across a->s must not inject ' as'")
+        XCTAssertEqual(journal.current.keys["a"]?.count, 1, "rescued swipe must not double-log tap offset")
+    }
+
+    func testClosingQuoteAfterSwipedWordAttachesWithoutInsertingSpace() throws {
+        let (field, plane) = try swipeKeyboard()
+        field.smartQuotesType = .yes
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        tap(.layerSwitch(.letters), on: plane)
+        swipe("hello", on: plane)
+        tap(.layerSwitch(.numbers), on: plane)
+        tap(.character("\""), on: plane)
+        XCTAssertEqual(field.text, "\u{201C}hello\u{201D}", "closing quote attaches without space and curls closed")
     }
 }
 

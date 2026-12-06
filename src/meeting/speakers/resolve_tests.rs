@@ -21,11 +21,7 @@ const D_ON: u64 = 300;
 const D_OFF: u64 = 1_500;
 const POLL: u64 = 500;
 const PHASES: [u64; 4] = [0, 137, 250, 433];
-const EVERY: [Strictness; 3] = [
-    Strictness::AsSeen,
-    Strictness::SteadyWindow,
-    Strictness::WholeSegment,
-];
+const EVERY: [Strictness; 1] = [Strictness::SteadyWindow];
 
 /// A scripted call: when each person talked. Person 0 is the user, whose
 /// words are on the microphone; everyone else shares the remote track.
@@ -130,6 +126,7 @@ impl Call {
                 at_ms,
                 holder: shown.and_then(|(_, holder)| holder.map(key)),
                 local_speaking: false,
+                took_ms: 0,
             });
             at_ms += POLL;
         }
@@ -224,7 +221,7 @@ fn people_taking_turns_are_each_named_for_every_word() {
     let words = call.words().0.len();
     assert_eq!(words, 56);
     for phase in PHASES {
-        for strictness in [Strictness::SteadyWindow, Strictness::WholeSegment] {
+        for strictness in EVERY {
             let said = call.heard(phase, strictness);
             assert_eq!(
                 call.score(&said),
@@ -232,10 +229,6 @@ fn people_taking_turns_are_each_named_for_every_word() {
                 "{phase} {strictness:?}"
             );
         }
-        // As seen, a word can fall between two looks; none is ever wrong.
-        let seen = call.score(&call.heard(phase, Strictness::AsSeen));
-        assert_eq!(seen.wrong, 0, "{phase}");
-        assert!(seen.right >= words - 8, "{phase} {seen:?}");
     }
 }
 
@@ -323,7 +316,7 @@ fn words_said_over_the_person_holding_the_floor_take_that_persons_name() {
 }
 
 #[test]
-fn a_reply_under_a_lingering_mark_is_not_named_unless_read_as_seen() {
+fn a_reply_under_a_lingering_mark_is_not_named() {
     // The mark stays on the first person for 1.5 s after they stop, and a
     // "yeah" 0.7 s in is too short to take it.
     let call = Call::of(4).says(1, 1_000, 4_000).says(2, 4_700, 4_900);
@@ -337,9 +330,6 @@ fn a_reply_under_a_lingering_mark_is_not_named_unless_read_as_seen() {
             "{phase}"
         );
     }
-    let seen = call.heard(433, Strictness::AsSeen);
-    assert_eq!(seen[reply], Said::By(key(1), Why::HeldFloor));
-
     // What is left: a look can be half a second late, so a reply that close
     // to the end of someone's speech can still take their name.
     let close = Call::of(4).says(1, 1_000, 4_000).says(2, 4_300, 4_500);
@@ -348,14 +338,33 @@ fn a_reply_under_a_lingering_mark_is_not_named_unless_read_as_seen() {
 }
 
 #[test]
-fn remote_words_while_the_user_holds_the_floor_are_nobodys() {
+fn remote_words_while_only_the_user_holds_the_floor_are_nobodys() {
     let call = Call::of(3).says(0, 1_000, 6_000).says(1, 3_000, 3_600);
     for phase in PHASES {
         for strictness in EVERY {
             let said = call.heard(phase, strictness);
-            let user = Said::ByNobody(WhyNot::LocalHeldFloor);
-            assert_eq!(said, [user, user], "{phase} {strictness:?}");
+            let nobody = Said::ByNobody(WhyNot::NobodyHeldFloor);
+            assert_eq!(said, [nobody, nobody], "{phase} {strictness:?}");
         }
+    }
+}
+
+#[test]
+fn lingering_local_ring_never_blocks_a_remote_speakers_opening_words() {
+    // Person 0 (local) finishes at 4_000 (ring lingers to 5_500); Person 1
+    // starts at 4_200 on system.wav. Because Person 0 is decoupled from the
+    // remote floor, Person 1's opening words keep Person 1's name cleanly.
+    let call = Call::of(3).says(0, 1_000, 4_000).says(1, 4_200, 8_000);
+    let (words, _) = call.words();
+    for phase in PHASES {
+        let evidence = independent_tile_evidence(&call, phase);
+        let said = each_word(
+            &words,
+            &evidence,
+            Calibration::Unproven,
+            Strictness::SteadyWindow,
+        );
+        assert_eq!(call.score(&said), all_right(words.len()), "{phase}");
     }
 }
 
@@ -429,12 +438,6 @@ fn looks_that_could_not_be_trusted_count_as_no_look() {
         };
         assert_eq!(*said, expected, "{word:?}");
     }
-    // As seen, the same looks cost only the words under them.
-    let seen = each_word(&words, &evidence, Calibration::Unproven, Strictness::AsSeen);
-    for (word, said) in words.iter().zip(&seen) {
-        let under = (3_000..5_500).contains(&word.middle_ms());
-        assert_eq!(*said == named, !under, "{word:?}");
-    }
 }
 
 /// The call app's mark can blink off for one look while its owner draws
@@ -455,6 +458,7 @@ fn a_mark_that_blinks_off_for_one_look_keeps_its_owners_words() {
                         at_ms,
                         holder: None,
                         local_speaking: false,
+                        took_ms: 0,
                     }
                 }
                 line => line,
@@ -484,26 +488,6 @@ fn a_mark_that_blinks_off_for_one_look_keeps_its_owners_words() {
         assert_eq!(score.wrong, 0, "{phase}");
         assert!(score.unnamed > 0, "{phase} {score:?}");
     }
-}
-
-#[test]
-fn a_whole_segment_is_named_or_none_of_it_is() {
-    // Half one person and half the next: nobody holds four words in five.
-    let call = run_on();
-    for phase in PHASES {
-        let said = call.heard(phase, Strictness::WholeSegment);
-        let score = call.score(&said);
-        assert_eq!((score.right, score.wrong), (0, 0), "{phase}");
-        assert!(said.contains(&Said::ByNobody(WhyNot::Mixed)), "{phase}");
-    }
-    // One person with a short reply over them: the whole segment is theirs,
-    // the reply included.
-    let call = Call::of(4).says(1, 1_000, 8_000).says(2, 4_000, 4_600);
-    let said = call.heard(0, Strictness::WholeSegment);
-    assert!(
-        said.iter()
-            .all(|said| *said == Said::By(key(1), Why::HeldFloor))
-    );
 }
 
 #[test]
@@ -568,6 +552,7 @@ fn independent_tile_evidence(call: &Call, phase_ms: u64) -> Vec<Evidence> {
             at_ms,
             holder,
             local_speaking,
+            took_ms: 0,
         });
         at_ms += POLL;
     }
@@ -819,7 +804,7 @@ fn taking_evidence_away_never_adds_a_name() {
         }
     }
     // The calls did name people, and thinning did cost names.
-    assert!(names > 5_000 && lost > 500, "{names} {lost}");
+    assert!(names > 2_000 * EVERY.len() && lost > 500, "{names} {lost}");
 }
 
 #[test]

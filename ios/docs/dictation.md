@@ -180,7 +180,7 @@ emoticon (":-)").
 name for @) and "at sign" become "@", and an address said around it joins
 up: "John at the rate Gmail dot com" becomes "john@gmail.com", "dot" turning
 into "." only inside the address (`SpokenCleanupRules.spokenSymbols`, run by
-`CleanupTagger.cleanIfEnabled` with Clean up what I say on or off, in the app
+`DictationPipeline.run` with Clean up what I say on or off, in the app
 and in-keyboard dictation). "at the rate" needs a domain after it, so "at the
 rate of 5%" and "at the rate we planned" stay; "at" alone is never touched.
 Apple's `SpeechTranscriber` glues the domain to the word before ("at the
@@ -198,21 +198,19 @@ between them, is written in digits: Apple's `SpeechTranscriber` writes
 1, 2, 3." "123" right after "test" or "testing" and ending its clause, which
 Parakeet and `DictationTranscriber` write for a quick "testing one two
 three", becomes "1, 2, 3" too (`SpokenCleanupRules.spokenCounts`, run by
-`CleanupTagger.cleanIfEnabled` before the tagger, with Clean up what I say on
+`DictationPipeline.run` before cleanup tagging, with Clean up what I say on
 or off). Other numbers stay ("Chapter one, two and three", "room 123", "test
-123 passed"). The tagger alone took a count in words for a self-correction
-("Test one two three" became "Test three."); `CleanupGuard` keeps it.
+123 passed").
 
 ## Numbers as digits (Settings › Dictation, on by default; English, every style but Verbatim)
 
 Numbers said in words are written in digits, as Apple's
 `SpeechTranscriber` writes them, so every engine reads the same
-(`SpokenNumbers`, run by `CleanupTagger.cleanIfEnabled` after Spoken counts and before
-the tagger, so the tagger never removes a number in digits outside a self-correction).
+(`SpokenNumbers`, run by `DictationPipeline.run` after Spoken counts and before
+cleanup tagging, so the tagger never removes a number in digits outside a paired self-correction).
 Parakeet V2 now and then writes a whole sentence in words ("The ratio is five point
 five.", "november twenty second"), mostly in a real voice: 53 of 80 test sentences in
-Ryan's cloned voice against 11 of 80 in macOS voices (macOS 27.2.1,
-`experiments/2026-11-22-hex-numbers`). It writes decimals ("5.5", "3.1.4", "1.2
+Ryan's cloned voice against 11 of 80 in macOS voices (macOS 27.2.1). It writes decimals ("5.5", "3.1.4", "1.2
 million"), percentages ("20%"), numbers from ten up and compounds ("25", "312",
 "15,000"; commas from 10,000, as Apple writes "8000"), years ("1999", "2026"), money
 with "dollars" ("$5", "$15.40"), two to nine before a plural noun or unit ("2 dogs", "6
@@ -261,7 +259,9 @@ and Type as I speak's, the two switches it replaced): **Off**, **In bar** (the d
 or **Into field**. **In bar**: the full keyboard's keys go and the words so far take their place
 under the recording bar (`LiveDictationPreviewView`), the settled words in the keys'
 ink and the tail the recogniser may still change muted, the newest line in view with
-whole lines above it. It takes every touch where the keys were, so nothing types while
+whole lines above it. On the split keyboard (the Duo unfolded) the bar and the words
+keep a centred column no wider than 600 pt, ✕ and ✓ at its end, rather than reaching
+the two halves' edges. It takes every touch where the keys were, so nothing types while
 it shows, and a tap on the words finishes the dictation as ✓ does (✕ is still the only
 way to throw one away). Only a tap, by the keys' own measures: a touch that moves more
 than a key's slop (`FullKeyboardEngine.accentSlop`, 10 pt) or is held as long as a key
@@ -334,8 +334,6 @@ were rewritten (7 of 336, "730." to "7.30."); words settle only at a pause. With
 results words came 2.7–3.5 s late, and `DictationTranscriber` rewrote 15% of them. The simulator has no speech models: in
 simulator builds only, `LiveTranscriptReplay` plays a recorded run (`live-replay.json` in
 the App Group, or the keyboard's own Library for an unsigned build) from the first audio.
-`ParakeetLiveTranscriber` (the audio so far again about once a second, a 20 s window) is
-written for when the speech model's own words should show, and not used yet.
 
 ## Apple Intelligence cleanup (Settings › Labs › Clean up with Apple Intelligence, iOS 26+)
 
@@ -406,7 +404,7 @@ picked and Multilingual again. The keyboard dictates its languages itself, as it
 it once Settings › Dictation › Speech model in keyboard has it loaded there (below), and
 with Apple's speech recognition until then or wherever it can't load. Which model is picked
 never opens Hex (until 2026-11-24, once Hex had it ready, Dictate and the Hex key opened
-Hex for its languages unless the keyboard had it loaded too). Measured on a Mac (`~/dev/experiments/2026-11-21-hex-multilingual-parakeet`):
+Hex for its languages unless the keyboard had it loaded too). Measured on macOS:
 mixed Dutch-English test sentences 7.5% WER against Apple Speech nl-NL's 26.9%,
 pure Dutch 0.9% (0.4%), pure English 0% (0%). Load memory, compile time and speed
 on an iPhone are unmeasured.
@@ -517,7 +515,7 @@ keyboard recording at 56 MB and peaking at 72 MB while V2 transcribed 9.4 s of a
 outside the footprint. Twenty dictations in one keyboard process stayed on V2 with a
 peak of 96 MB, ten hide-and-show cycles and a five-minute hide kept the process and the
 model, a new process reloaded it in 0.3 s, and Ultra peaked at 66 MB (607 MB on the
-Neural Engine). A probe keyboard (`~/dev/experiments/2026-11-22-hex-keyboard-asr/native`)
+Neural Engine). A probe keyboard
 put 60 s of audio at 0.25–0.5 s; on the CPU, four chunks at once passed the limit
 there, so the keyboard never runs that. Linking FluidAudio into the keyboard grows its binary from
 5.9 to 12.6 MB and, with the switch off, its footprint at launch by about 0.2 MB
@@ -525,37 +523,19 @@ there, so the keyboard never runs that. Linking FluidAudio into the keyboard gro
 
 ## Clean up what I say (Settings › Dictation › Clean up what I say)
 
-Off by
-default. For every style but `Verbatim`, Hex's dictation cleanup tagger
-labels each spoken word KEEP or DELETE on the iPhone and drops ums,
-repeats, and the words a spoken correction replaces ("3pm, actually 4pm"
-becomes "4pm"); a word goes only above P(DELETE) 0.98.
-`CleanupReconstruction`, a port of the tagger's `reconstruct.js`, then
-repairs the commas and capitals next to a deletion. It never adds,
-reorders, or changes words. The tagger only knows English (run on
-Spanish it dropped negations: "Te digo que no puedo ir" became "Te
-puedo ir"), so Spanish, German and Norwegian get word rules instead
-(`SpokenCleanupRules`): the language's hesitation sounds go (the
-styles' list below), a filler between commas goes ("este", "o sea"),
-and a correction marker set off by commas ("digo", "perdón", "no",
-"mejor dicho"; "nein", "ich meine"; "nei", "nei vent", "jeg mener")
-drops the words it replaces, counted back to the nearest earlier word
-that matches the repair's first word or is of its kind (a number,
-weekday, month, or today and tomorrow): "a las 3, digo, a las 4" becomes
-"a las 4". With no such word the sentence stays as said, and other
-languages stay as heard. It runs after transcription and learned fixes
-and custom vocabulary, before Apple Intelligence
-cleanup, translation, and formatting, in in-keyboard dictation and in the
-app. The tagger is a BERT L-4/H-512 token classifier fine-tuned from
-Google's Apache-2.0 `bert_uncased_L-4_H-512_A-8` on generated examples,
-shipped as an int8 Core ML model (28.5 MB) with its WordPiece vocabulary
-once, in `HEXKeyboard.appex` (`HEXKeyboard/CleanupTagger/`). The app loads
-it from there. `CleanupTokenizer` matches Hugging Face's `BertTokenizer`,
-including its Unicode 8.0 character classes. The model loads on the Neural
-Engine or CPU when a dictation starts recording with the experiment on,
-stays loaded, and is freed on a memory warning. Cleanup gets 150 ms; a
-timeout, an error, or a result with no words left keeps the transcript as
-heard.
+On by default. For every style but `Verbatim`, Spanish, German and Norwegian run
+deterministic word rules (`SpokenCleanupRules`) in both the app and `HEXKeyboard.appex`,
+while English dictations in the host app run Hex's schema-3 structural Span-CRF model
+(`CleanupTaggerV3.1`, `HEXMobile/CleanupV3/`, matching desktop's `GuardMode::Pure`).
+`HEXKeyboard.appex` ships no cleanup model weights and keeps full deterministic formatting
+(`spokenSymbols`, `spokenCounts`, `SpokenNumbers`, and non-English `SpokenCleanupRules`)
+inside `DictationPipeline.run`. In the host app, `CleanupV3ModelStore` downloads
+`HexCleanupTagger-3-macos.zip` (`model-cleanup-tagger-3`) on demand into
+`Application Support/models/cleanup-v3/`, compiles `CleanupTaggerV3.mlpackage` once per
+package content hash, loads on `.cpuOnly`, warms on a serial worker queue, unloads on memory
+warnings or when toggled off, and enforces pure safety invariants (`CleanupV3Safety`) plus
+post-tagger compound, email, 24-hour clock, and developer-token normalization within a
+350 ms–1,000 ms windowed budget while preserving every newline and paragraph break.
 
 ## Custom vocabulary (Settings › Dictation › Custom vocabulary)
 
@@ -1028,10 +1008,15 @@ app, a warm session and the Action Button each kept 59.8 s.
   the iPhone's hears the speakers and the road), else the iPhone's, so AirPods
   and other Bluetooth headphones keep playing at full quality and nothing
   waits for call audio; **iPhone** always the built-in one; **Bluetooth** also
-  Bluetooth hands-free microphones (AirPods, Bluetooth car kits, which iOS
-  can't tell from headphones), in call audio (8–16 kHz) and still mixing. Only
-  Bluetooth adds `allowBluetoothHFP`, and the input is always set
-  explicitly. The warm keepalive stays on the iPhone's microphone whatever the
+  Bluetooth microphones (AirPods, Bluetooth car kits, which iOS can't tell from
+  headphones) while still mixing. On iOS 26+ without Voice Isolation, Bluetooth
+  records in `.default` mode with `bluetoothHighQualityRecording` alongside
+  `allowBluetoothHFP` (and `setPrefersNoInterruptionsFromSystemAlerts(true)`,
+  reset on teardown), so supported AirPods capture full-bandwidth bidirectional
+  audio and other headsets or car kits fall back to HFP call audio (8–16 kHz);
+  Voice Isolation keeps `.voiceChat`. Only Bluetooth adds `allowBluetoothHFP`,
+  and the input is always set explicitly. The warm keepalive stays on the
+  iPhone's microphone whatever the
   choice, so a warm session never holds a car or headset in call audio between
   dictations; a dictation moves to its input as it starts (a Bluetooth
   headset's call link can take 0.5–2 s, unmeasured here). The setting replaced

@@ -841,7 +841,7 @@ fn run_inference_worker(
     output: &SyncSender<OutputJob>,
     events: &mpsc::Sender<WorkerEvent>,
 ) {
-    while let Ok(job) = jobs.recv() {
+    while let Ok(mut job) = jobs.recv() {
         let _busy = DictationInference::begin();
         let _ = events.send(WorkerEvent::Stage {
             job_id: job.job_id,
@@ -858,6 +858,7 @@ fn run_inference_worker(
                 audio_ms,
                 "transcribed dictation"
             );
+            job.context.transcription_model = transcribed.model;
             let raw = transcribed.text;
             // Labs › Stop phrase: the words that finished this capture never
             // reach the text, and a capture that was only the phrase reads as
@@ -1136,6 +1137,11 @@ impl Parakeet {
 
     pub(crate) fn stream_options(&self) -> Option<&transcribe_cpp::StreamOptions> {
         self.session.stream_options()
+    }
+
+    /// Whether this model's family can stream on some device.
+    pub(crate) fn supports_streaming(&self) -> bool {
+        self.session.supports_streaming()
     }
 
     /// Whether this model streams with Parakeet's buffered chunk menus, whose

@@ -1,7 +1,4 @@
 //! Post-tagger consistency passes for Clean up what I say v2:
-//! - preserve an explicit meridiem ("a.m." / "p.m.") deleted inside a spoken
-//!   time self-correction when its immediate repair is a bare 12-hour clock
-//!   time ("10 a.m., sorry, 10:30" -> "10:30 a.m."), never inventing one;
 //! - join 2-3 adjacent plain words whose lowercase alphanumeric letters match
 //!   an active mixed-case or technical hyphenated vocabulary term;
 //! - normalize mixed-dot spoken emails where ASR already wrote dots but left
@@ -10,32 +7,16 @@
 //! - align a "first.<near_last>@domain" email handle's surname to an explicit
 //!   "First Last" name spoken in the same utterance when within one edit.
 
+mod dev_itn;
+
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+pub(super) use dev_itn::normalize_developer_tokens;
+
 use regex::Regex;
 
-use super::itn::{is_amount_word, is_ones, is_tens, norm};
 use crate::dictation::screen_vocabulary::is_technical_kebab;
-
-static ATTACHED_TIME_MERIDIEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(\d{1,2})(?:[:.][0-5]\d)?(a\.m\.?|p\.m\.?|am|pm)$")
-        .expect("a fixed pattern compiles")
-});
-
-static STANDALONE_MERIDIEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(a\.m\.?|p\.m\.?|am|pm)$").expect("a fixed pattern compiles")
-});
-
-static CLOCK_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d{1,2})(?:[:.][0-5]\d)?$").expect("a fixed pattern compiles"));
-
-static BARE_CLOCK_REPAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"^([(\[{"\x{201c}\x{2018}]*)(\d{1,2})[:.]([0-5]\d)([,.?!:;)\]}"\x{201d}\x{2019}]*)$"#,
-    )
-    .expect("a fixed pattern compiles")
-});
 
 static EMAIL_HANDLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b([A-Za-z]+)\.([A-Za-z]{4,})@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)")
@@ -67,147 +48,92 @@ const EMAIL_TLDS: &[&str] = &[
 /// being treated as an email local part ("billing.ts at github.com",
 /// "example.com at github.com").
 const LOCAL_BLOCKED_SUFFIXES: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "py", "go", "sh", "so", "md", "json", "toml", "yaml", "yml",
-    "txt", "html", "css", "scss", "sql", "swift", "kt", "java", "rb", "php", "cpp", "hpp", "csv",
-    "xml", "pdf", "png", "jpg", "jpeg", "svg", "gif", "mp3", "mp4", "wav", "zip", "tar", "gz",
-    "dmg", "pkg", "app", "exe", "dll", "log", "env", "lock", "bak", "tmp", "cfg", "ini", "conf",
-    "com", "org", "net", "io", "dev", "ai", "edu", "gov", "xyz", "gg",
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "py",
+    "go",
+    "sh",
+    "zsh",
+    "so",
+    "md",
+    "mdx",
+    "json",
+    "jsonl",
+    "ndjson",
+    "toml",
+    "yaml",
+    "yml",
+    "txt",
+    "html",
+    "css",
+    "scss",
+    "sql",
+    "swift",
+    "kt",
+    "java",
+    "rb",
+    "php",
+    "cpp",
+    "hpp",
+    "c",
+    "h",
+    "wgsl",
+    "onnx",
+    "gguf",
+    "plist",
+    "xcprivacy",
+    "proto",
+    "graphql",
+    "tf",
+    "nix",
+    "lua",
+    "zig",
+    "csv",
+    "xml",
+    "pdf",
+    "png",
+    "jpg",
+    "jpeg",
+    "svg",
+    "gif",
+    "mp3",
+    "mp4",
+    "wav",
+    "zip",
+    "tar",
+    "gz",
+    "dmg",
+    "pkg",
+    "app",
+    "exe",
+    "dll",
+    "log",
+    "env",
+    "lock",
+    "bak",
+    "tmp",
+    "cfg",
+    "ini",
+    "conf",
+    "com",
+    "org",
+    "net",
+    "io",
+    "dev",
+    "ai",
+    "edu",
+    "gov",
+    "xyz",
+    "gg",
 ];
 
-const MERIDIEM_OR_OCLOCK: &[&str] = &["am", "pm", "a.m", "p.m", "a.m.", "p.m.", "o'clock"];
-const NON_CLOCK_FOLLOWERS: &[&str] = &[
-    "percent",
-    "percentage",
-    "per",
-    "times",
-    "x",
-    "each",
-    "apiece",
-    "points",
-    "point",
-    "people",
-    "person",
-    "items",
-    "days",
-    "weeks",
-    "months",
-    "years",
-];
 const OPEN_QUOTES_BRACKETS: &[char] = &['(', '[', '{', '"', '\'', '\u{201c}', '\u{2018}'];
 const CLOSE_PUNCT: &[char] = &[
     ',', '.', '?', '!', ';', ':', ')', ']', '}', '"', '\'', '\u{201d}', '\u{2019}',
 ];
-
-fn canonical_meridiem(raw: &str) -> String {
-    let dotted = raw.contains('.');
-    let first = raw.chars().next().unwrap_or('a');
-    let upper = first.is_uppercase();
-    let is_am = first.eq_ignore_ascii_case(&'a');
-    match (is_am, dotted, upper) {
-        (true, true, true) => "A.M.".into(),
-        (true, true, false) => "a.m.".into(),
-        (true, false, true) => "AM".into(),
-        (true, false, false) => "am".into(),
-        (false, true, true) => "P.M.".into(),
-        (false, true, false) => "p.m.".into(),
-        (false, false, true) => "PM".into(),
-        (false, false, false) => "pm".into(),
-    }
-}
-
-fn is_clock_predecessor(token: &str) -> bool {
-    let cleaned = norm(token);
-    if cleaned.is_empty() || cleaned == "i" {
-        return false;
-    }
-    if let Some(found) = CLOCK_TOKEN.captures(&cleaned) {
-        return found[1]
-            .parse::<u32>()
-            .is_ok_and(|hour| (1..=12).contains(&hour));
-    }
-    cleaned == "o'clock" || is_ones(&cleaned) || is_tens(&cleaned)
-}
-
-/// Extracts the last explicit clock-time meridiem inside a deleted correction
-/// run, if the speaker stated one ("10 a.m., sorry" -> Some("a.m.")).
-/// Standalone "am" without a preceding clock token ("I am, sorry") is
-/// ignored so the English verb never becomes a meridiem.
-pub(super) fn deleted_time_meridiem(deleted_words: &[&str]) -> Option<String> {
-    let mut found = None;
-    for (index, &word) in deleted_words.iter().enumerate() {
-        let trimmed = word
-            .trim_matches(|ch| "\"\x27()[]{}\u{201c}\u{201d}\u{2018}\u{2019}\x60".contains(ch))
-            .trim_end_matches([',', '?', '!', ';', ':']);
-        if let Some(cap) = ATTACHED_TIME_MERIDIEM.captures(trimmed) {
-            if cap[1]
-                .parse::<u32>()
-                .is_ok_and(|hour| (1..=12).contains(&hour))
-            {
-                found = Some(canonical_meridiem(&cap[2]));
-            }
-            continue;
-        }
-        if STANDALONE_MERIDIEM.is_match(trimmed)
-            && index > 0
-            && is_clock_predecessor(deleted_words[index - 1])
-        {
-            found = Some(canonical_meridiem(trimmed));
-            continue;
-        }
-        if index >= 2 {
-            let prev = norm(deleted_words[index - 1]);
-            let curr = norm(word);
-            if matches!((prev.as_str(), curr.as_str()), ("a", "m") | ("p", "m"))
-                && is_clock_predecessor(deleted_words[index - 2])
-            {
-                let upper = deleted_words[index - 1]
-                    .chars()
-                    .find(|ch| ch.is_alphabetic())
-                    .is_some_and(char::is_uppercase);
-                let raw = format!("{prev}.{curr}.");
-                found = Some(if upper { raw.to_uppercase() } else { raw });
-            }
-        }
-    }
-    found
-}
-
-/// Carries each deleted correction's meridiem onto its immediate repair token
-/// when that repair is a bare 12-hour H:MM or H.MM clock time.
-pub(super) fn restore_meridiems(out: &mut [String], repairs: &[(usize, String)]) {
-    for (at, meridiem) in repairs {
-        let Some(token) = out.get(*at).cloned() else {
-            continue;
-        };
-        let Some(cap) = BARE_CLOCK_REPAIR.captures(&token) else {
-            continue;
-        };
-        let Ok(hour) = cap[2].parse::<u32>() else {
-            continue;
-        };
-        if !(1..=12).contains(&hour) {
-            continue;
-        }
-        if let Some(next) = out.get(at + 1) {
-            let next_norm = norm(next);
-            if MERIDIEM_OR_OCLOCK.contains(&next_norm.as_str())
-                || is_amount_word(&next_norm)
-                || NON_CLOCK_FOLLOWERS.contains(&next_norm.as_str())
-            {
-                continue;
-            }
-        }
-        let lead = &cap[1];
-        let minute = &cap[3];
-        let trail = &cap[4];
-        let clean_trail = if meridiem.ends_with('.') && trail.starts_with('.') {
-            &trail[1..]
-        } else {
-            trail
-        };
-        out[*at] = format!("{lead}{hour}:{minute} {meridiem}{clean_trail}");
-    }
-}
 
 /// Active mixed-case and technical hyphenated vocabulary terms indexed by
 /// their lowercase alphanumeric concatenation, in priority order.
@@ -217,29 +143,28 @@ pub(super) struct CompoundVocabulary {
 }
 
 impl CompoundVocabulary {
+    /// The speaker's own vocabulary: a mixed-case name and a technical
+    /// hyphenated term both join ("Cloud sync" to "CloudSync", "react query"
+    /// to "react-query").
     pub(super) fn new<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::with_screen(terms, std::iter::empty::<&str>())
+    }
+
+    /// The speaker's vocabulary first, then one capture's screen vocabulary.
+    /// A screen scrape annotates a window, not the words the speaker chose, so
+    /// mixed-case names and hyphenated slugs cannot authorize joining prose.
+    /// Only short letter/digit identifiers from the screen may join; names
+    /// still reach ASR prompting, and saved terms retain joining authority.
+    pub(super) fn with_screen<'a, 'b>(
+        terms: impl IntoIterator<Item = &'a str>,
+        screen: impl IntoIterator<Item = &'b str>,
+    ) -> Self {
         let mut by_alnum = HashMap::new();
         for raw in terms {
-            let term = raw.trim();
-            if term.is_empty()
-                || term.contains(char::is_whitespace)
-                || term.contains(['@', '/', '\\', ':'])
-            {
-                continue;
-            }
-            let mixed_case = term.chars().skip(1).any(char::is_uppercase)
-                && term.chars().any(char::is_lowercase);
-            let hyphenated = term.contains('-')
-                && !term.starts_with('-')
-                && !term.ends_with('-')
-                && (mixed_case || is_technical_kebab(term));
-            if !mixed_case && !hyphenated {
-                continue;
-            }
-            let key = alnum_lower(term);
-            if key.chars().count() >= 5 {
-                by_alnum.entry(key).or_insert_with(|| term.to_owned());
-            }
+            add(&mut by_alnum, raw, true);
+        }
+        for raw in screen {
+            add(&mut by_alnum, raw, false);
         }
         Self { by_alnum }
     }
@@ -321,8 +246,55 @@ impl CompoundVocabulary {
             return None;
         }
         key.push_str(&alnum_lower(last_core));
+        if key.chars().count() < 5 {
+            let mut cores = Vec::with_capacity(span.len());
+            cores.push(first_core);
+            cores.extend_from_slice(&span[1..span.len() - 1]);
+            cores.push(last_core);
+            let has_prose_word = cores.iter().any(|core| {
+                core.chars().count() >= 2
+                    && crate::dictation::short_terms::is_short_english_stopword(core)
+            });
+            let all_single_chars = cores.iter().all(|core| core.chars().count() == 1);
+            if has_prose_word || (all_single_chars && cores.len() < 3) {
+                return None;
+            }
+        }
         let canonical = self.by_alnum.get(&key)?;
         Some(format!("{lead}{canonical}{possessive}{trail}"))
+    }
+}
+
+/// Adds one join target under its lowercase alphanumeric letters.
+/// `saved` distinguishes explicit vocabulary from incidental screen text.
+fn add(by_alnum: &mut HashMap<String, String>, raw: &str, saved: bool) {
+    let term = raw.trim();
+    if term.is_empty() || term.contains(char::is_whitespace) || term.contains(['@', '/', '\\', ':'])
+    {
+        return;
+    }
+    let mixed_case =
+        term.chars().skip(1).any(char::is_uppercase) && term.chars().any(char::is_lowercase);
+    let short_alnum_id = term.chars().any(|ch| ch.is_ascii_digit())
+        && term.chars().any(char::is_alphabetic)
+        && crate::dictation::short_terms::is_corroborated_short_identifier(term, false);
+    if !saved && !(short_alnum_id && is_plain_alnum(term)) {
+        return;
+    }
+    let hyphenated = term.contains('-')
+        && !term.starts_with('-')
+        && !term.ends_with('-')
+        && (mixed_case || is_technical_kebab(term));
+    if !mixed_case && !hyphenated && !short_alnum_id {
+        return;
+    }
+    let key = alnum_lower(term);
+    let len = key.chars().count();
+    if len >= 5
+        || ((3..=4).contains(&len)
+            && !crate::dictation::short_terms::is_short_english_stopword(&key))
+    {
+        by_alnum.entry(key).or_insert_with(|| term.to_owned());
     }
 }
 
@@ -507,99 +479,7 @@ pub(super) fn align_email_handles(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::decode::{Action, Decode, Span, Tag};
-    use super::super::itn::Kind;
-    use super::super::render::render_v22;
     use super::*;
-
-    fn rendered(words: &str, actions: &[Action], spans: &[Span]) -> String {
-        let words: Vec<&str> = words.split_whitespace().collect();
-        let tags: Vec<Tag> = actions
-            .iter()
-            .zip(spans)
-            .map(|(&action, &span)| Tag {
-                action,
-                span,
-                ..Tag::KEEP
-            })
-            .collect();
-        render_v22(&words, &tags, &Decode::default())
-    }
-
-    #[test]
-    fn meridiem_is_preserved_across_time_self_correction_and_never_invented() {
-        use Action::{DeleteCorrection as C, DeleteFiller as F, Keep as K};
-        let o = Span::Outside;
-
-        assert_eq!(
-            rendered("10 a.m., sorry, 10:30", &[C, C, C, K], &[o; 4]),
-            "10:30 a.m."
-        );
-        assert_eq!(
-            rendered("10 a.m. Sorry, 10.30.", &[C, C, C, K], &[o; 4]),
-            "10:30 a.m."
-        );
-        assert_eq!(
-            rendered(
-                "Let's meet at 2 p.m., um, no wait, 2:15?",
-                &[K, K, K, C, C, F, C, C, K],
-                &[o; 9]
-            ),
-            "Let's meet at 2:15 p.m.?"
-        );
-        assert_eq!(
-            rendered("Call at 10am, sorry, 10:45.", &[K, K, C, C, K], &[o; 5]),
-            "Call at 10:45 am."
-        );
-        assert_eq!(
-            rendered(
-                "at ten a.m., sorry, ten thirty.",
-                &[K, C, C, C, K, K],
-                [
-                    o,
-                    o,
-                    o,
-                    o,
-                    Span::Begin(Kind::Number),
-                    Span::Inside(Kind::Number)
-                ]
-                .as_slice()
-            ),
-            "at 10:30 a.m."
-        );
-        // Earlier bare times in the same sentence stay untouched; only the repair gets it.
-        assert_eq!(
-            rendered(
-                "We met at 10:30, and tomorrow let's do 10 a.m., sorry, 10:30.",
-                &[K, K, K, K, K, K, K, K, C, C, C, K],
-                &[o; 12]
-            ),
-            "We met at 10:30, and tomorrow let's do 10:30 a.m."
-        );
-        // Never invent a meridiem when none was spoken.
-        assert_eq!(
-            rendered(
-                "Let's meet at 10:00, sorry, 10:30.",
-                &[K, K, K, C, C, K],
-                &[o; 6]
-            ),
-            "Let's meet at 10:30."
-        );
-        // Never treat the verb "am" in "I am" as a clock meridiem.
-        assert_eq!(
-            rendered("I am, sorry, 10:30 works.", &[C, C, C, K, K], &[o; 5]),
-            "10:30 works."
-        );
-        // Never duplicate a meridiem already spoken on the repair.
-        assert_eq!(
-            rendered(
-                "Meet at 10 a.m., sorry, 11:30 a.m.",
-                &[K, K, C, C, C, K, K],
-                &[o; 7]
-            ),
-            "Meet at 11:30 a.m."
-        );
-    }
 
     #[test]
     fn active_compound_vocabulary_joins_matching_spans_safely() {
@@ -630,6 +510,49 @@ mod tests {
 
         let ordered = CompoundVocabulary::new(["StreamKit", "stream-kit"]);
         assert_eq!(ordered.join("Use stream kit here."), "Use StreamKit here.");
+    }
+
+    #[test]
+    fn screen_vocabulary_never_hyphenates_an_ordinary_prose_pair() {
+        let vocab = CompoundVocabulary::with_screen(
+            ["CloudSync"],
+            ["dark-mode", "login-flow", "react-query"],
+        );
+        // A saved name still joins its spoken pair.
+        assert_eq!(
+            vocab.join("Switch to Cloud sync now."),
+            "Switch to CloudSync now."
+        );
+        // Its lowercase kebab slugs annotate the window, not the speaker, so
+        // ordinary prose pairs stay two words.
+        assert_eq!(
+            vocab.join("Turn on dark mode, then fix the login flow."),
+            "Turn on dark mode, then fix the login flow."
+        );
+        assert_eq!(
+            vocab.join("Warm the react query cache."),
+            "Warm the react query cache."
+        );
+        // Saved vocabulary still joins its own hyphenated term.
+        let saved = CompoundVocabulary::new(["react-query"]);
+        assert_eq!(
+            saved.join("Warm the react query cache."),
+            "Warm the react-query cache."
+        );
+    }
+
+    #[test]
+    fn screen_compounds_do_not_rewrite_spoken_prose() {
+        let terms = ["peakShare", "stickySpill", "Flip-Dot", "CloudSync"];
+        let screen = CompoundVocabulary::with_screen([], terms);
+        let spoken = "What is peak share again? Clean the sticky spill. Flip dot and Cloud sync.";
+        assert_eq!(screen.join(spoken), spoken);
+        assert_eq!(
+            CompoundVocabulary::new(terms).join(spoken),
+            "What is peakShare again? Clean the stickySpill. Flip-Dot and CloudSync."
+        );
+        let identifier = CompoundVocabulary::with_screen([], ["k8s"]);
+        assert_eq!(identifier.join("Use k 8 s."), "Use k8s.");
     }
 
     #[test]
@@ -706,5 +629,18 @@ mod tests {
         for line in unchanged {
             assert_eq!(normalize_mixed_dot_emails(line), line, "{line}");
         }
+    }
+
+    #[test]
+    fn corroborated_short_compounds_join_without_collapsing_prose_pairs() {
+        let vocab = CompoundVocabulary::new(["NaN", "gRPC", "GPT4", "iOS", "InAn", "OnA"]);
+        assert_eq!(
+            vocab.join("Handle n a n in g rpc on i os with gpt 4."),
+            "Handle NaN in gRPC on iOS with GPT4."
+        );
+        assert_eq!(
+            vocab.join("Wait in an hour and put it on a shelf, as a test."),
+            "Wait in an hour and put it on a shelf, as a test."
+        );
     }
 }

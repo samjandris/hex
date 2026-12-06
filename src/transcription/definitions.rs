@@ -16,8 +16,9 @@ use super::artifacts::{
     KB_WHISPER_MEDIUM_ARTIFACT, NB_WHISPER_MEDIUM_ARTIFACT, NEMOTRON_3_5_ASR_ARTIFACT,
     NEMOTRON_3_5_LANGUAGES, NEMOTRON_3_5_LOCALES, ORUKEET_ARTIFACT, PARAKEET_ULTRA_ARTIFACT,
     PARAKEET_UNIFIED_ENGLISH_ARTIFACT, PARAKEET_V2_ARTIFACT, PARAKEET_V3_ARTIFACT,
-    PARAKEET_V3_LANGUAGES, QWEN_ARTIFACT, QWEN_LANGUAGES, QWENCLEO_ARTIFACT, SENSEVOICE_ARTIFACT,
-    UNDERDOG_BARK_3_CLEAN_ARTIFACT, UNDERDOG_BARK_3_PRO_ARTIFACT, WHISPER_ARTIFACT,
+    PARAKEET_V3_LANGUAGES, QWEN_1_7B_ARTIFACT, QWEN_ARTIFACT, QWEN_LANGUAGES, QWENCLEO_ARTIFACT,
+    SENSEVOICE_ARTIFACT, UNDERDOG_BARK_3_CLEAN_ARTIFACT, UNDERDOG_BARK_3_PRO_ARTIFACT,
+    WHISPER_ARTIFACT,
 };
 use super::languages::LANGUAGES;
 use super::models::TranscriptionModelId;
@@ -115,8 +116,13 @@ pub struct GgufArtifact {
 
 impl GgufArtifact {
     pub(super) fn download_url(&self) -> String {
+        self.download_url_from(super::hf_endpoint::endpoint())
+    }
+
+    /// The artifact's pinned URL under `endpoint` (no trailing slash).
+    pub(super) fn download_url_from(&self, endpoint: &str) -> String {
         format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
+            "{endpoint}/{}/resolve/{}/{}",
             self.repository, self.revision, self.filename
         )
     }
@@ -130,21 +136,20 @@ impl GgufArtifact {
 impl ModelDefinition {
     /// A catalog GGUF model, or an import that is on, present, and unchanged.
     pub fn available(&self) -> bool {
-        self.available_where(crate::labs::k_quant_models())
+        self.available_where(crate::labs::k_quant_models(), crate::labs::parakeet_ultra())
     }
 
-    /// [`available`] against `k_quants` rather than this process's Labs
-    /// switch, so a test can run either side of Labs › Smaller model files.
-    pub(crate) fn available_where(&self, k_quants: bool) -> bool {
+    /// [`available`] against `k_quants` and `parakeet_ultra` rather than this
+    /// process's Labs switches (Smaller model files, Parakeet Ultra), so a
+    /// test or `hex settings apply` can decide them from settings.
+    pub(crate) fn available_where(&self, k_quants: bool, parakeet_ultra: bool) -> bool {
         match (&self.runtime, self.id) {
             (ModelRuntime::AppleSpeech, _) => false,
             (ModelRuntime::Gguf(_), TranscriptionModelId::Custom(id)) => {
                 super::custom_models::usable(id)
                     && (!super::custom_models::uses_k_quants(id) || k_quants)
             }
-            (ModelRuntime::Gguf(_), TranscriptionModelId::ParakeetUltra) => {
-                crate::labs::parakeet_ultra()
-            }
+            (ModelRuntime::Gguf(_), TranscriptionModelId::ParakeetUltra) => parakeet_ultra,
             (ModelRuntime::Gguf(_), _) => true,
         }
     }
@@ -160,6 +165,8 @@ impl ModelDefinition {
     pub fn runtime_language<'a>(&self, language: &'a str) -> &'a str {
         match self.id {
             TranscriptionModelId::WhisperLargeV3Turbo if language == "fil" => "tl",
+            // Whisper knows Bokmål only as Norwegian.
+            TranscriptionModelId::WhisperLargeV3Turbo if language == "nb" => "no",
             // Its prompt and advertised languages are locales: `de-DE`.
             TranscriptionModelId::Nemotron35Asr => NEMOTRON_3_5_LOCALES
                 .iter()
@@ -170,8 +177,21 @@ impl ModelDefinition {
     }
 
     pub fn runtime_language_hint<'a>(&self, language: &'a str) -> Option<&'a str> {
-        (language != AUTO_LANGUAGE && self.accepts_language_hint)
-            .then(|| self.runtime_language(language))
+        if language == AUTO_LANGUAGE || !self.accepts_language_hint {
+            return None;
+        }
+        // Omit forced `language Chinese` on Qwen3-ASR when Chinese is selected
+        // so intra-sentential Mandarin-English code-switching preserves English
+        // tokens instead of transliterating them into Hanzi.
+        if language == "zh"
+            && matches!(
+                &self.runtime,
+                ModelRuntime::Gguf(artifact) if artifact.architecture == "qwen3_asr"
+            )
+        {
+            return None;
+        }
+        Some(self.runtime_language(language))
     }
 
     /// The languages Settings offers for this model, in [`LANGUAGES`] order,
@@ -374,6 +394,17 @@ pub const MODELS: &[ModelDefinition] = &[
         word_error_rate: Some(7.64),
         streams: false,
         runtime: gguf(&QWEN_ARTIFACT),
+        languages: languages(QWEN_LANGUAGES),
+        accepts_language_hint: true,
+        supports_language_detection: true,
+    },
+    ModelDefinition {
+        id: TranscriptionModelId::Qwen3Asr17B,
+        name: text("Qwen3-ASR 1.7B"),
+        realtime: "~9x",
+        word_error_rate: Some(7.14),
+        streams: false,
+        runtime: gguf(&QWEN_1_7B_ARTIFACT),
         languages: languages(QWEN_LANGUAGES),
         accepts_language_hint: true,
         supports_language_detection: true,

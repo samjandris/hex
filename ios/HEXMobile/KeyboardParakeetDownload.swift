@@ -29,7 +29,7 @@ final class SpeechModelDownloadNetwork {
     @ObservationIgnored private var observers: [@MainActor (Bool) -> Void] = []
 
     init(
-        defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup),
+        defaults: UserDefaults? = KeyboardBridge.sharedDefaults,
         isUnmetered: Bool? = nil,
         watchesConnection: Bool = true
     ) {
@@ -255,7 +255,7 @@ final class KeyboardParakeetDownload {
     /// `--snap-state model-card-waiting|downloading|ready`: Home's card in each state on the
     /// simulator. The keyboard's limit is cleared, so nothing really downloads.
     func applyFixture(_ scene: String) {
-        let group = UserDefaults(suiteName: KeyboardBridge.appGroup)
+        let group = KeyboardBridge.sharedDefaults
         for key in [KeyboardParakeetSettings.enabledKey, KeyboardParakeetSettings.keyboardLimitKey, SpeechModelHomeCard.dismissedKey] {
             group?.removeObject(forKey: key)
         }
@@ -625,11 +625,11 @@ struct SpeechModelHomeCard: View {
 
     static let dismissedKey = "home.speechModelCard.dismissed"
 
-    static func isDismissed(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) -> Bool {
+    static func isDismissed(_ defaults: UserDefaults? = KeyboardBridge.sharedDefaults) -> Bool {
         defaults?.bool(forKey: dismissedKey) ?? false
     }
 
-    static func dismiss(_ defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    static func dismiss(_ defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         defaults?.set(true, forKey: dismissedKey)
     }
 

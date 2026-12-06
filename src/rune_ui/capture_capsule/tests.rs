@@ -1062,6 +1062,58 @@ fn renders_the_recording_level() {
     }
 }
 
+/// Labs › Unified capture: an Annotate recording's pen as the pill that
+/// names its mode ([`super::badge`]), resting and drawing, against
+/// `tests/golden/capture-capsule-recording-annotate*.png`.
+/// `HEX_UPDATE_GOLDENS=1` rewrites them. Without a GPU adapter it skips.
+#[test]
+#[cfg(target_os = "macos")]
+fn the_annotate_pill_goldens() {
+    super::surface::FIXTURE_SHORTCUT.set(true);
+    let Ok(gpu) = rune::render::Gpu::try_new(rune::render::Gpu::instance(), None) else {
+        eprintln!("skipping the Annotate pill's goldens: no GPU adapter");
+        return;
+    };
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let mut misses = Vec::new();
+    for (name, from) in [
+        ("recording-annotate", "recording"),
+        ("recording-annotate-drawing", "recording-drawing"),
+    ] {
+        let (_, pres) = stills().into_iter().find(|(n, _)| *n == from).unwrap();
+        for dark in [false, true] {
+            let theme = if dark { "dark" } else { "light" };
+            let mut state = CapsuleState::still(pres.clone(), "0:07", None);
+            let shown = state.surface.pres.clone();
+            state.surface.badge = true;
+            state.surface = std::mem::take(&mut state.surface).settled(shown);
+            let mut rt = crate::rune_ui::offscreen::runtime(
+                state,
+                view,
+                (PANEL_W, PANEL_H),
+                env(dark),
+                text(),
+            );
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Annotate")),
+                "{name}: the pill names its mode"
+            );
+            let (w, h, pixels) = draw(&gpu, &mut rt, TOP + 40.0 + 36.0);
+            let file = format!("capture-capsule-{name}-{theme}");
+            let path = folder.join(format!("{file}.png"));
+            if let Err(miss) =
+                crate::rune_ui::offscreen::compare_golden(&file, &path, w, h, &pixels)
+            {
+                misses.push(miss);
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
 /// Pixels of the panel's top `height` points, at 2×.
 fn render(gpu: &rune::render::Gpu, pres: Pres, dark: bool) -> (u32, u32, Vec<u8>) {
     let height = match &pres {
@@ -1074,7 +1126,7 @@ fn render(gpu: &rune::render::Gpu, pres: Pres, dark: bool) -> (u32, u32, Vec<u8>
             ..
         }) => super::surface::LIST_Y + super::always_view::always_height(config) + 28.0,
         _ => {
-            let (shell, _) = super::surface::layout_at(&pres, "0:00", false);
+            let (shell, _) = super::surface::layout_at(&pres, "0:00", false, false);
             (shell[1] + shell[3] + 36.0).max(TOP + 40.0 + 36.0)
         }
     };
@@ -1208,6 +1260,100 @@ fn capture_capsule_snapshots() {
             let theme = if dark { "dark" } else { "light" };
             let path = folder.join(format!("{name}-{theme}.png"));
             rune::render::write_png(&path, w, h, &pixels).unwrap();
+        }
+    }
+}
+
+fn search_caret_x(rt: &Runtime<CapsuleState>) -> Option<f32> {
+    let input = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("input"))?;
+    let s = rt.env.scale;
+    let [ix, iy, iw, ih] = input.rect.map(|v| v * s);
+    rt.instances
+        .iter()
+        .find(|inst| {
+            inst.params[1] == 0.0
+                && inst.fill[3] > 0.5
+                && (inst.rect[2] - 1.5 * s).abs() <= 1.5
+                && inst.rect[3] >= 8.0 * s
+                && inst.rect[0] >= ix - 2.0 * s
+                && inst.rect[0] <= ix + iw + 2.0 * s
+                && inst.rect[1] >= iy
+                && inst.rect[1] + inst.rect[3] <= iy + ih
+        })
+        .map(|inst| inst.rect[0] / s)
+}
+
+#[test]
+fn the_search_field_draws_a_caret_advances_with_edits_and_shows_ibeam_cursor() {
+    use crate::capture_host::{EditKey, TextStep};
+
+    let all = stills();
+    let empty_pres = all
+        .iter()
+        .find(|(n, _)| *n == "list-guess")
+        .unwrap()
+        .1
+        .clone();
+    let typed_pres = all
+        .iter()
+        .find(|(n, _)| *n == "list-typed")
+        .unwrap()
+        .1
+        .clone();
+    let moved_pres = {
+        let mut beats = vec![
+            processing(),
+            In(Input::Written {
+                bundle: "example.scrawl".into(),
+                routing: true,
+            }),
+            In(Input::Routed(guess())),
+            In(Input::OpenList),
+            In(Input::Type("he".into())),
+            In(Input::Edit(EditKey::Left {
+                step: TextStep::Char,
+                shift: false,
+            })),
+        ];
+        let _ = &mut beats;
+        after(&beats)
+    };
+
+    for dark in [true, false] {
+        let mut rt_empty = runtime(empty_pres.clone(), dark);
+        let x0 = search_caret_x(&rt_empty).expect("empty search field draws a visible caret");
+
+        let rt_typed = runtime(typed_pres.clone(), dark);
+        let x2 = search_caret_x(&rt_typed).expect("typed search field draws a visible caret");
+        assert!(
+            x2 > x0 + 8.0,
+            "typing 'he' advances the caret ({x0} -> {x2}, dark={dark})"
+        );
+
+        let rt_moved = runtime(moved_pres.clone(), dark);
+        let x1 = search_caret_x(&rt_moved).expect("caret stays visible after Left arrow");
+        assert!(
+            x1 > x0 + 2.0 && x1 < x2 - 2.0,
+            "Left arrow moves caret between 'h' and 'e' ({x0} < {x1} < {x2}, dark={dark})"
+        );
+
+        let field = rt_empty
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("field"))
+            .expect("search field mounted");
+        let [fx, fy, fw, fh] = field.rect;
+        for sample_x in [fx + 8.0, fx + fw * 0.5, fx + fw - 8.0] {
+            rt_empty.pointer_move(sample_x, fy + fh * 0.5);
+            rt_empty.frame(0.0);
+            assert_eq!(
+                rt_empty.cursor(),
+                rune::Cursor::Text,
+                "hovering search field at x={sample_x} shows I-beam cursor (dark={dark})"
+            );
         }
     }
 }
