@@ -198,9 +198,11 @@ final class FullKeyboardEngine {
             guard language != oldValue else { return }
             commitHangulComposition()
             cancelAllTouches()
+            shift.reset()
             retroactiveRepair.resetForLanguage()
             autocorrect.setLanguage(language)
             rebuildLayout(cause: "language")
+            refreshAutoCapitalization()
             refreshSuggestions()
         }
     }
@@ -357,6 +359,7 @@ final class FullKeyboardEngine {
         syncAdaptiveField()
         adaptiveTouch?.forget()
         autocorrect.hostDidChange(beforeInput: typingContext)
+        clearOneShotShift()
         refreshAutoCapitalization()
         refreshSuggestions()
         trackpadFieldChanged()
@@ -486,6 +489,7 @@ final class FullKeyboardEngine {
         // The strip shows a swipe's readings: mid-swipe they're only shown, after it one
         // takes the swiped word's place.
         if isSwiping { return }
+        clearOneShotShift()
         if suggestion.kind == .swiped {
             replaceSwipedWord(with: suggestion.replacement)
             return
@@ -649,7 +653,7 @@ final class FullKeyboardEngine {
             commitHangulComposition()
             touch.returnLayer = layerState.layer
             layerState.switchTo(next)
-            if next == .letters, shift.state != .locked { shift.reset() }
+            if next == .letters { shift.reset() }
             rebuildLayout(cause: "layer_key")
             if next == .letters { refreshAutoCapitalization() }
         case .character, .space, .returnKey, .hex, .globe, .emoji, .dismiss:
@@ -840,6 +844,7 @@ final class FullKeyboardEngine {
         adaptiveTouch?.forget()
         suggestionSpaceBefore = nil
         target.adjustTextPosition(byCharacterOffset: offset)
+        clearOneShotShift()
         refreshAutoCapitalization()
         refreshSuggestions()
     }
@@ -931,6 +936,7 @@ final class FullKeyboardEngine {
                 autocorrect.decoderTaps = currentTokenTaps
                 _ = finishWord(ending: "")
             }
+            clearOneShotShift()
             insert("\n", source: nil)
             typingLog?.context("return")
         case .layerSwitch:
@@ -952,8 +958,9 @@ final class FullKeyboardEngine {
             activeAccentTouchID = nil
             typingLog?.ui("accent_cancel", [TypingLogField("id", .int(id))])
         }
-        guard touches.removeValue(forKey: id) != nil else { return }
+        guard let touch = touches.removeValue(forKey: id) else { return }
         touchOrder.removeAll { $0 == id }
+        releaseCancelledShiftIfNeeded(touch)
         onChange?()
     }
 
@@ -991,6 +998,7 @@ final class FullKeyboardEngine {
     /// keyboard does (black box, iOS 27.2), and the strip then offers what you typed
     /// (`offeringRevert`); Adaptive touch keeps the word's taps for that revert.
     func deleteBackward(takesSwipeBack: Bool = true, source: String = "key") {
+        clearOneShotShift()
         if deleteHangulBackward() { return }
         if source == "key", undoRetroactiveRepairIfNeeded() { return }
         // The held space is a boundary question that deletes nothing: ask it before forgetting
@@ -1028,6 +1036,7 @@ final class FullKeyboardEngine {
     }
 
     func deleteWordBackward() {
+        clearOneShotShift()
         commitHangulComposition()
         retroactiveRepair.clearTransient()
         swipedWord = nil
@@ -1295,6 +1304,7 @@ final class FullKeyboardEngine {
     /// `point` is where the space bar was tapped, as on the unsplit keyboard.
     private func typeSpace(at point: CGPoint? = nil) {
         spaceDecodeUs = 0
+        clearOneShotShift()
         commitHangulComposition()
         // Space never autocorrects a swiped word: it is a reading, not a typo.
         let afterSwipe = swipedWord != nil
@@ -1422,7 +1432,9 @@ final class FullKeyboardEngine {
 
     func rebuildLayoutIfNeeded() {
         if layout.layer != layerState.layer {
+            if layerState.layer == .letters { shift.reset() }
             rebuildLayout(cause: "layer_auto")
+            if layerState.layer == .letters { refreshAutoCapitalization() }
         }
     }
 

@@ -243,16 +243,37 @@ extension FullKeyboardEngine {
                 insert(character, source: "slide")
             }
             layerState.switchTo(returnLayer)
+            if returnLayer == .letters { shift.reset() }
             rebuildLayout(cause: "layer_slide")
-            refreshAutoCapitalization()
+            if returnLayer == .letters { refreshAutoCapitalization() }
         } else if touch.typedWhileHeld || (touch.hasSlid && layout.hitTest(point)?.kind == .layerSwitch(returnLayer)) {
             if touch.typedWhileHeld {
                 commitHeldRolloverTouches()
             }
             layerState.switchTo(returnLayer)
-            if returnLayer == .letters, shift.state != .locked { shift.reset() }
+            if returnLayer == .letters { shift.reset() }
             rebuildLayout(cause: touch.typedWhileHeld ? "layer_chord" : "layer_slide_back")
             if returnLayer == .letters { refreshAutoCapitalization() }
         }
+    }
+
+    /// Clears one-shot shift (preserving Caps Lock and held shift) and notifies the key plane
+    /// when shift changes.
+    func clearOneShotShift() {
+        let before = shift
+        shift.clearOneShot()
+        if shift != before {
+            logState("shift_clear")
+            onChange?()
+        }
+    }
+
+    /// Releases `shift.isHeld` when a cancelled shift touch was the last held shift key so
+    /// cancelled touches cannot leave the keyboard stuck in uppercase.
+    func releaseCancelledShiftIfNeeded(_ touch: ActiveTouch) {
+        guard touch.key.kind == .shift, shift.isHeld,
+              !touches.values.contains(where: { $0.key.kind == .shift }) else { return }
+        shift.shiftUp()
+        logState("cancel")
     }
 }

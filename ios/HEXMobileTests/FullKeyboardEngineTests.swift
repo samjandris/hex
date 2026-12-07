@@ -869,7 +869,7 @@ final class FullKeyboardEngineTests: XCTestCase {
         XCTAssertFalse(engine.takesStripTouch(at: bottomRim), "0.12 s guard expires promptly")
     }
 
-    func testCapsLockSurvivesABCLayerSwitchAndTwoThumb123ChordReturnsToLetters() {
+    func testCapsLockClearsOnABCLayerSwitchAndTwoThumb123ChordReturnsToLetters() {
         tap(.shift)
         now += 0.1
         tap(.shift)
@@ -877,10 +877,9 @@ final class FullKeyboardEngineTests: XCTestCase {
         tap(.layerSwitch(.numbers))
         tap(.character("1"))
         tap(.layerSwitch(.letters))
-        XCTAssertEqual(engine.shift.state, .locked, "tapping ABC from 123 preserves Caps Lock")
+        XCTAssertEqual(engine.shift.state, .off, "tapping ABC from 123 turns Caps Lock off as on iOS")
         tap(.character("a"))
-        XCTAssertEqual(target.text, "1A")
-        tap(.shift)
+        XCTAssertEqual(target.text, "1a")
 
         // Two-thumb chord: hold 123 with thumb 1, tap "7" with thumb 2, release 123 -> back on letters.
         let numbersKeyPoint = point(.layerSwitch(.numbers))
@@ -890,7 +889,7 @@ final class FullKeyboardEngineTests: XCTestCase {
         engine.touchEnded(id: 10, at: numbersKeyPoint)
         XCTAssertEqual(engine.layout.layer, .letters, "releasing held 123 after tapping a digit returns to letters")
         tap(.character("b"))
-        XCTAssertEqual(target.text, "1A7b")
+        XCTAssertEqual(target.text, "1a7b")
     }
 
     func testIPadNumberPadsOmitABCAndStayOnNumbersAcrossSpace() {

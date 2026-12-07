@@ -38,15 +38,12 @@ nonisolated struct ShiftStateMachine: Equatable, Sendable {
         if state == .locked {
             state = .off
             lastTapDown = nil
-        } else if state == .on, let last = lastTapDown, now - last < Self.doubleTapWindow {
+        } else if let last = lastTapDown, now - last < Self.doubleTapWindow {
             state = .locked
             lastTapDown = nil
-        } else if state == .off {
-            state = .on
-            lastTapDown = now
         } else {
-            state = .off
-            lastTapDown = nil
+            state = state == .off ? .on : .off
+            lastTapDown = now
         }
     }
 
@@ -95,6 +92,16 @@ nonisolated struct ShiftStateMachine: Equatable, Sendable {
             state = .off
             isAutomatic = false
         }
+    }
+
+    /// Clears one-shot shift (manual or automatic) and any pending double-tap window while
+    /// preserving Caps Lock and a held shift, matching Apple's iOS keyboard on space, delete,
+    /// return, suggestion picks, and cursor moves.
+    mutating func clearOneShot() {
+        lastTapDown = nil
+        guard state == .on, !isHeld else { return }
+        state = .off
+        isAutomatic = false
     }
 
     mutating func reset() {

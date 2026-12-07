@@ -104,7 +104,10 @@ extension FullKeyboardView {
             view.isHidden = false
             view.alpha = 1
         }
+        engine.shift.reset()
         engine.textDidChange()
+        engine.refreshAutoCapitalization()
+        plane.setNeedsDisplay()
         refreshReturnKey()
         refreshStrip()
         setNeedsLayout()

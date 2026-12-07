@@ -70,18 +70,54 @@ final class ShiftStateMachineTests: XCTestCase {
         XCTAssertEqual(shift.state, .off)
     }
 
-    func testClearingAutoCapsDoesNotJumpStraightToCapsLock() {
+    func testDoubleTapFromAutoCapsLocks() {
         var shift = ShiftStateMachine()
         shift.refreshAutoCapitalization(true)
         shift.shiftDown(now: 0)
         shift.shiftUp()
-        XCTAssertEqual(shift.state, .off, "one tap clears auto-caps without priming double-tap")
+        XCTAssertEqual(shift.state, .off, "one tap clears auto-caps")
         shift.shiftDown(now: 0.15)
         shift.shiftUp()
-        XCTAssertEqual(shift.state, .on, "tapping again turns user shift on rather than jumping to caps lock")
-        shift.shiftDown(now: 0.30)
+        XCTAssertEqual(shift.state, .locked, "double-tap from auto-caps locks caps lock as on iOS")
+    }
+
+    func testDoubleTapFromSlowManualShiftLocks() {
+        var shift = ShiftStateMachine()
+        shift.shiftDown(now: 0)
         shift.shiftUp()
-        XCTAssertEqual(shift.state, .locked, "double-tapping from user shift locks caps lock")
+        XCTAssertEqual(shift.state, .on)
+        // Wait past double-tap window, then double-tap Shift.
+        shift.shiftDown(now: 1.0)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .off)
+        shift.shiftDown(now: 1.15)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .locked, "double-tap from settled manual shift locks caps lock as on iOS")
+    }
+
+    func testClearOneShotClearsManualAndAutoShiftButPreservesCapsLockAndHeld() {
+        var shift = ShiftStateMachine()
+        shift.shiftDown(now: 0)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .on)
+        shift.clearOneShot()
+        XCTAssertEqual(shift.state, .off)
+        // Clearing also drops the double-tap window so a quick next tap is a fresh one-shot.
+        shift.shiftDown(now: 0.1)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .on)
+
+        shift.shiftDown(now: 0.2)
+        shift.shiftUp()
+        XCTAssertEqual(shift.state, .locked)
+        shift.clearOneShot()
+        XCTAssertEqual(shift.state, .locked, "caps lock survives clearOneShot")
+
+        shift.reset()
+        shift.shiftDown(now: 2)
+        shift.clearOneShot()
+        XCTAssertTrue(shift.isHeld)
+        XCTAssertTrue(shift.isUppercase, "held shift survives clearOneShot")
     }
 
     func testRefreshAutoCapitalizationFalsePreservesManualShift() {
@@ -128,8 +164,6 @@ final class ShiftStateMachineTests: XCTestCase {
         shift.shiftDown(now: 5)
         shift.shiftUp()
         shift.shiftDown(now: 5.1)
-        shift.shiftUp()
-        shift.shiftDown(now: 5.2)
         shift.shiftUp()
         XCTAssertEqual(shift.state, .locked)
         XCTAssertTrue(shift.isUserShift, "caps lock")
