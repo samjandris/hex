@@ -613,7 +613,8 @@ prefix, including when speech recognition fell back to Apple Speech. Live words
 and non-English cleanup are unchanged.
 
 With **Dictation › Speech model in keyboard** and **Labs › 14-language speech
-model** on, the keyboard uses Cohere Nano when ready. It reads a recording one
+model** on, the keyboard waits for Cohere Nano to finish its first load when
+you stop dictating. It reads a recording one
 35-second window at a time, splitting at quiet points like the app. The recording
 can span any number of windows. It joins the results before English cleanup.
 The separate Parakeet 90-second limit applies only to Parakeet. A missing speech

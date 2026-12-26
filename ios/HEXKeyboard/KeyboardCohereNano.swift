@@ -207,7 +207,17 @@ final class KeyboardCohereNano {
     }
 
     func transcribe(_ url: URL, audioSeconds: Double) async -> KeyboardParakeet.Transcript? {
-        guard let choice = Self.choice() else { return nil }
+        guard let requested = Self.choice() else { return nil }
+        // A short dictation can finish before the keyboard's delayed warm-up. Join that
+        // load or start it now so the same load cannot also crowd out English cleanup.
+        if loaded?.directory != requested.installed.directory {
+            if loadTask == nil {
+                KeyboardParakeet.shared.releaseForOtherModel()
+                warmUp()
+            }
+            await loadTask?.value
+        }
+        guard !Task.isCancelled, let choice = Self.choice() else { return nil }
         let before = KeyboardParakeet.memory()
         func fallback(_ reason: String) -> KeyboardParakeet.Transcript? {
             KeyboardProbeLog.shared.write(
@@ -216,7 +226,7 @@ final class KeyboardCohereNano {
             return nil
         }
         guard let loaded, loaded.directory == choice.installed.directory else {
-            return fallback(loadTask != nil ? "still loading" : "not loaded")
+            return fallback("not loaded")
         }
         guard !KeyboardCleanup.shared.isRunning else { return fallback("cleanup running") }
         guard !isTranscribing else { return fallback("another transcription running") }
