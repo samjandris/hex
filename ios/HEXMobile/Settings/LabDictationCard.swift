@@ -4,6 +4,7 @@ import SwiftUI
 /// dictation is evidence of what ran, even if a download or setting changed.
 struct LabDictationCard: View {
     let dictation: DictationController
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -14,15 +15,25 @@ struct LabDictationCard: View {
                     SettingsSectionHeader(title: "Keyboard dictation")
                     SettingsCard {
                         row("Voice", icon: "waveform", value: speech.displayName)
-                        SettingsDivider(leading: 50)
+                        SettingsDivider(leading: 16 + iconWidth + 12)
                         row("Cleanup", icon: "wand.and.stars", value: cleanup.label)
-                    }
 
-                    if let last = CleanupTaggerSettings().keyboardReport {
-                        if last.engine == speech && last.outcome == cleanup {
-                            Label("Used for your last keyboard dictation", systemImage: "checkmark.circle")
-                        } else {
-                            Label("Last used · \(last.engine.displayName) + \(last.outcome.label)", systemImage: "clock")
+                        if let last = CleanupTaggerSettings().keyboardReport {
+                            let matches = last.engine == speech && last.outcome == cleanup
+                            SettingsDivider(leading: 16 + iconWidth + 12)
+                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                Image(systemName: matches ? "checkmark.circle" : "clock")
+                                    .frame(width: iconWidth)
+                                if matches {
+                                    Text("Used for your last keyboard dictation")
+                                } else {
+                                    Text("Last used · \(last.engine.displayName) + \(last.outcome.label)")
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
@@ -42,7 +53,7 @@ struct LabDictationCard: View {
     private func row(_ title: LocalizedStringKey, icon: String, value: String) -> some View {
         SettingsAdaptiveRow {
             HStack(spacing: 12) {
-                Image(systemName: icon).foregroundStyle(.blue).frame(width: 22)
+                Image(systemName: icon).frame(width: iconWidth)
                 Text(title)
             }
         } control: {

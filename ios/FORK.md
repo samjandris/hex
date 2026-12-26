@@ -1,22 +1,22 @@
 # Maintaining Hex Lab
 
 `upstream/dev` is stock Hex. `origin/dev` integrates the fork and is the only
-branch to ship. Keep one small commit per behavior, including its relevant
+branch to ship. Keep one focused commit per topic, including its relevant
 checks and notes. Fold fixes into the owning commit on the next sync. The
 old `ios-*` PR branches are history. Never replay them on top of these.
 
 | Topic | Base | What to keep and when to drop it |
 | --- | --- | --- |
 | `feature/ios-identity` | `upstream/dev` | Keep the signing team, bundle IDs, App Group, URL scheme, disabled upstream feedback and blue iOS icon separate from the store install. Check new targets and entitlements. Reuse any upstream identity configuration that covers these needs. |
-| `feature/keyboard-cohere` | `upstream/dev` | Start speech when the keyboard appears. An immediate stop waits for the same load. Longer clips stay on Cohere across 35 and 90 seconds. Drop each part upstream handles. Keep the memory and language guards. |
-| `feature/keyboard-cleanup` | `feature/keyboard-cohere` | Use the existing cleanup preference for both the app and keyboard. With warm mic off, finish eligible English dictation in the keyboard. Load cleanup on demand and respect memory warnings. Remove the shared snapshot and runner once upstream covers this locally. |
-| `feature/ios-home` | `feature/keyboard-cleanup` | Keep Home read-only except for Dictate and Advanced. Show the speech engine and cleanup, distinguishing the last keyboard result from configured models. Use upstream settings behind Advanced. Retire the card if upstream covers this. Leave the keyboard UI alone. |
+| `feature/keyboard-dictation` | `upstream/dev` | Prepare Cohere when the keyboard appears. Wait for that load on immediate stop and keep long recordings on Cohere. Run full English cleanup on demand inside the keyboard using the app's cleanup switch, even with warm mic off. Respect memory and language guards. Review speech and cleanup independently and drop each part upstream covers. |
+| `feature/ios-home` | `feature/keyboard-dictation` | Keep Home read-only except for Dictate and Advanced. Show the speech engine, cleanup and last keyboard result in one card. Use upstream settings behind Advanced. Retire the card if upstream covers this. Leave the keyboard UI alone. |
 
 ## Each sync
 
-1. Fetch both remotes. Save the old base and topic tips locally. Compare the
-   new upstream implementation with each behavior above, even if the patch
-   applies cleanly. Record a keep, rewrite or drop decision per behavior.
+1. Fetch both remotes. Before moving any refs, save the previous release
+   (`origin/dev`), its upstream base, the new `upstream/dev` and the topic
+   tips as commit IDs. Compare upstream with each behavior above, even if
+   the patch applies cleanly. Record a keep, rewrite or drop decision for each.
 2. Rebase topics in table order. For a dependent topic, replay **only** its
    own commit with `git rebase --onto <new-base> <old-base> <topic>`. When a
    parent goes away, move its children to the nearest surviving base. Adapt
@@ -35,3 +35,20 @@ old `ios-*` PR branches are history. Never replay them on top of these.
    verify that the merged tree matches the tested integration. Build a signed
    standalone release with the next build number. Keep personal settings,
    vocabulary, recordings, logs and signing material out of Git.
+
+## Settings changes in every rebase reply
+
+Compare the old and new upstream revisions, then the previous Hex Lab release
+and the integrated result. Check the app, Advanced (including Labs), keyboard,
+shared defaults and migrations. A setting can change without its label changing.
+Record the previous release and new upstream commit in the fork PR.
+
+Include **Settings changes** in the reply to the user. Lead with anything
+worth reviewing. For each new, changed, moved, renamed or removed setting,
+give its path in Hex Lab, what changed and why it matters, its default, and
+whether existing choices carry over or need action. Mention availability
+limits and any upstream controls the fork hides, replaces or handles
+automatically. Flag unknown upgrade behavior instead of guessing.
+
+If there are no changes, say so explicitly. Summarize other user-visible
+changes since the previous release separately.

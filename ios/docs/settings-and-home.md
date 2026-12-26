@@ -9,8 +9,8 @@ and every `--snap-state` scene the app and the keyboard render.
 
 Hex Lab keeps **Dictate**, the transcript and setup status on Home. A
 read-only card names the speech engine and cleanup available to the keyboard.
-The line below uses the last completed local keyboard dictation. If another
-engine or basic formatting ran, the line says so. The report contains only
+The card's footer shows whether the last local keyboard dictation used both.
+If another engine or basic formatting ran, it says so. The report contains only
 the engine and cleanup outcome. Opening Home changes no settings.
 
 **Advanced** opens the original settings pages, iOS Settings, setup,
