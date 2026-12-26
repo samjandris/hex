@@ -13,24 +13,10 @@ nonisolated struct CleanupTaggerSettings: Sendable {
     private static let keyboardKey = "experiments.cleanupTagger.inKeyboard"
     private static let reportKey = "experiments.cleanupTagger.keyboardReport"
 
-    private static let sampleKey = "experiments.cleanupTagger.keyboardSample"
-
-    /// A short-lived request from Labs. The keyboard uses a built-in string and discards
-    /// its output. Leaving the page cancels a request that hasn't started.
-    var sampleRequest: Date? {
-        get {
-            guard let date = resolvedDefaults?.object(forKey: Self.sampleKey) as? Date,
-                  (-90...0).contains(date.timeIntervalSinceNow) else { return nil }
-            return date
-        }
-        nonmutating set { resolvedDefaults?.set(newValue, forKey: Self.sampleKey) }
-    }
-
     var inKeyboard: Bool {
         get { resolvedDefaults?.bool(forKey: Self.keyboardKey) ?? false }
         nonmutating set {
             resolvedDefaults?.set(newValue, forKey: Self.keyboardKey)
-            sampleRequest = nil
             keyboardReport = nil
             keyboardGuard.forget()
         }

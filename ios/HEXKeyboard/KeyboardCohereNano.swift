@@ -26,7 +26,6 @@ final class KeyboardCohereNano {
 
     nonisolated static let loadGuardModel = "keyboardCohereNano"
     static let engineName = "Cohere Nano (keyboard)"
-    static let longestAudio: Double = 35.0
     static let loadPatience: TimeInterval = 180
     static let neuralEngineEvidence = KeyboardParakeet.neuralEngineEvidence
     static let reloadAfterWarning: TimeInterval = 300
@@ -221,15 +220,9 @@ final class KeyboardCohereNano {
         }
         guard !KeyboardCleanup.shared.isRunning else { return fallback("cleanup running") }
         guard !isTranscribing else { return fallback("another transcription running") }
-        guard audioSeconds <= Self.longestAudio else {
-            return fallback("longer than \(Int(Self.longestAudio)) s")
-        }
-        guard KeyboardParakeetBudget.allowsTranscription(
-            footprint: before.footprint,
-            available: before.available,
-            audioSeconds: audioSeconds
-        ) else {
-            return fallback("short of memory for \(String(format: "%.0f", audioSeconds)) s of audio")
+        // The keyboard only needs room for one encoder window, however long the file is.
+        guard KeyboardParakeetBudget.allowsCohereWindow(footprint: before.footprint, available: before.available) else {
+            return fallback("short of memory for a speech window")
         }
 
         isTranscribing = true
@@ -247,7 +240,9 @@ final class KeyboardCohereNano {
             let runtime = loaded.runtime
             let tokenID = choice.tokenID
             let text = try await Task.detached(priority: .userInitiated) {
-                try runtime.transcribe(audioURL: url, languageTokenID: tokenID)
+                try CohereNanoFrontend.transcribeKeyboardRecording(url) { samples in
+                    try runtime.transcribe(samples: samples, languageTokenID: tokenID)
+                }
             }.value
             let seconds = Date().timeIntervalSince(started)
             let peak = sampler.stop()

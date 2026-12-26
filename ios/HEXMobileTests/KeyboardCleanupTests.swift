@@ -65,7 +65,8 @@ final class KeyboardCleanupTests: XCTestCase {
         }
         XCTAssertTrue(keyboard.keyboardGuard.lastLoadWasInterrupted)
         XCTAssertFalse(ParakeetLoadGuard(defaults: defaults).lastLoadWasInterrupted)
-        keyboard.keyboardReport = .init(outcome: .interrupted)
+        keyboard.keyboardReport = .init(outcome: .interrupted, engine: .cohereNano)
+        XCTAssertEqual(app.keyboardReport?.engine, .cohereNano)
         XCTAssertEqual(app.keyboardReport?.outcome, .interrupted)
         app.inKeyboard = false
         XCTAssertNil(keyboard.keyboardReport)
@@ -73,21 +74,16 @@ final class KeyboardCleanupTests: XCTestCase {
         XCTAssertTrue(app.isEnabled)
     }
 
-    func testInsufficientHeadroomAndDeadlineDoNotLoadEvenAMissingModel() throws {
+    func testLowMemorySkipsModelLoading() throws {
         let model = KeyboardCleanupModel(directory: URL.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let threshold = KeyboardCleanupBudget.requiredBytes
         XCTAssertFalse(KeyboardCleanupBudget.allows(available: threshold - 1))
         XCTAssertTrue(KeyboardCleanupBudget.allows(available: threshold))
         let skipped = try model.clean(
             "hello", engine: .cohereNano, style: .polished, protectedTerms: [],
-            deadline: .now.advanced(by: .seconds(1)), available: { threshold - 1 }
+            available: { threshold - 1 }
         )
         XCTAssertEqual(skipped, .fallback(.lowMemory))
-        let expired = try model.clean(
-            "hello", engine: .parakeetUltra, style: .casual, protectedTerms: [],
-            deadline: .now, available: { threshold }
-        )
-        XCTAssertEqual(expired, .fallback(.timeout))
     }
 
     @MainActor
@@ -109,47 +105,26 @@ final class KeyboardCleanupTests: XCTestCase {
     }
 
     @MainActor
-    func testTimeoutCannotStartAnotherPredictionBeforeTheFirstActuallyFinishes() async throws {
-        let runner = KeyboardCleanupRunner()
-        let barrier = DispatchSemaphore(value: 0)
-        defer { barrier.signal() }
-        var releases = 0
-        let timedOut = await runner.run(budget: .milliseconds(50)) { _ in
-            _ = barrier.wait(timeout: .now() + 2)
-            return .cleaned("late")
-        } finished: { _ in releases += 1 }
-        XCTAssertEqual(timedOut, .fallback(.timeout))
-        XCTAssertTrue(runner.isRunning)
-        let busy = await runner.run { _ in .cleaned("overlap") } finished: { _ in XCTFail() }
-        XCTAssertEqual(busy, .fallback(.busy))
-        barrier.signal()
-        for _ in 0..<100 where runner.isRunning { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertFalse(runner.isRunning)
-        XCTAssertEqual(releases, 1)
-        let next = await runner.run { _ in .cleaned("next") } finished: { valid in XCTAssertTrue(valid) }
-        XCTAssertEqual(next, .cleaned("next"))
-        XCTAssertFalse(runner.isRunning)
-    }
-
-    @MainActor
-    func testWarningStopsPredictionAndBlocksFurtherLoads() async throws {
+    func testAWarningCancelsCleanupAndProtectsFollowingDictations() async throws {
         let runner = KeyboardCleanupRunner()
         let barrier = DispatchSemaphore(value: 0)
         defer { barrier.signal() }
         let task = Task {
-            await runner.run { _ in
+            await runner.run {
                 _ = barrier.wait(timeout: .now() + 2)
-                return .cleaned("too late")
-            } finished: { _ in }
+                return .cleaned("late")
+            }
         }
-        while !runner.isRunning { await Task.yield() }
+        for _ in 0..<100 where !runner.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(runner.isRunning)
+        let overlap = await runner.run { .cleaned("busy") }
+        XCTAssertEqual(overlap, .fallback(.busy))
         runner.memoryWarning()
+        barrier.signal()
         let result = await task.value
         XCTAssertEqual(result, .fallback(.lowMemory))
-        barrier.signal()
-        for _ in 0..<100 where runner.isRunning { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertTrue(runner.coolingDown)
-        let next = await runner.run { _ in .cleaned("unexpected") } finished: { _ in XCTFail() }
+        XCTAssertFalse(runner.isRunning)
+        let next = await runner.run { .cleaned("unexpected") }
         XCTAssertEqual(next, .fallback(.lowMemory))
     }
 }

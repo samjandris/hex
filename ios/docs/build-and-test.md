@@ -19,9 +19,11 @@ is downloaded on demand by the host app (`CleanupV3ModelStore`, release
 `model-cleanup-tagger-3`) into `Application Support/models/cleanup-v3/`. Neither
 target bundles its weights. **Labs › Full cleanup in keyboard** publishes a
 compiled copy and compact encoder tables in the App Group. `KeyboardCleanupTests`
-covers table parity, snapshot validation, memory and timing guards, and fallback.
-For a physical extension check, select the fork’s keyboard with Full Access and
-use [the sample test](dictation.md#full-cleanup-in-keyboard).
+covers table parity, snapshot validation, memory guards and fallback.
+`StreamingAudioResamplerTests` checks that keyboard Cohere visits every
+frame in order across the 35-second and 90-second boundaries. On a phone,
+use [the cleanup status](dictation.md#full-cleanup-in-keyboard) to check which
+models ran after dictating in another app.
 
 Labs › Smart context autocorrect's typing model (`HexTypingLM.mlpackage`) is downloaded
 on demand by the host app too (`TypingLMModelStore`, release `ios-typing-lm-v1`), compiled

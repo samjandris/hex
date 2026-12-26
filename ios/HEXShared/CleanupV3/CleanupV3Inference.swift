@@ -88,6 +88,7 @@ nonisolated struct CleanupV3Inference {
         var margins = [Int](repeating: 0, count: words.count)
 
         for window in tokenizer.overlapping(words: words, maxTokens: maxTokens, prefix: prefix, overlap: 16) {
+            try Task.checkCancellation()
             if let deadline, ContinuousClock.now >= deadline {
                 throw EngineError.deadlineExpired
             }
@@ -118,7 +119,7 @@ nonisolated struct CleanupV3Inference {
         asr: CleanupV3Asr,
         casual: Bool,
         protectedTerms: [String],
-        deadline: ContinuousClock.Instant
+        deadline: ContinuousClock.Instant? = nil
     ) throws -> String {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let hasWords = lines.contains { line in

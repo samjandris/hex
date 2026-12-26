@@ -4,10 +4,11 @@ This fork builds **Hex Lab** and **Hex Lab Keyboard** alongside the store app.
 They use a separate App Group, URL scheme, settings and model downloads. Feedback
 to the upstream workspace is disabled.
 
-For English cleanup while **Keep mic warm** is off, enable **Dictation › Clean up
-what I say** and **Labs › Full cleanup in keyboard**. Choose a style other than
-Verbatim. Once the model is ready, **Test in keyboard with sample text** checks
-the extension without a recording. See [the cleanup settings](docs/dictation.md#full-cleanup-in-keyboard).
+For Cohere and full English cleanup in the keyboard, leave **Keep mic warm** off.
+Enable **Speech model in keyboard** and **Clean up what I say** in Dictation,
+then **14-language speech model** and **Full cleanup in keyboard** in Labs.
+Use a style other than Verbatim. The [cleanup status](docs/dictation.md#full-cleanup-in-keyboard)
+shows which engine transcribed the last English dictation.
 
 **Status:** Internal TestFlight app (`HEXMobile`), custom keyboard extension
 (`HEXKeyboard`), and Live Activity + Control Center widget extension
