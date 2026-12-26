@@ -18,6 +18,7 @@ pub(crate) use linux_input as input;
 pub(crate) mod live_typing;
 pub(crate) mod login_item;
 pub(crate) mod meeting_capsules;
+pub(crate) mod meeting_page;
 pub(crate) mod output;
 pub(crate) mod paste;
 pub(crate) mod pipewire;
@@ -29,6 +30,7 @@ pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod tray;
 pub(crate) mod typed_text;
+pub(crate) mod window_capture;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;

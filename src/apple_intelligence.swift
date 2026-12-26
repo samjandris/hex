@@ -103,8 +103,9 @@ private func respond<Content: Generable>(
     }
 }
 
-/// One plain-text pass: a cleaned or restyled transcript, with no guided
-/// structure. The answer is the model's own words, so a caller judges it
+/// One plain-text pass: a cleaned or restyled transcript, or a meeting
+/// call retried after its guided form was refused, with no guided
+/// structure. Only a plain string gets the permissive guardrails. The answer is the model's own words, so a caller judges it
 /// before using it. `temperature` lets a caller ask for more variation than
 /// the cleanup's 0.2.
 @available(macOS 26.0, *)
@@ -178,13 +179,17 @@ private final class BlockingResult<Value: Sendable>: @unchecked Sendable {
     }
 }
 
+/// Runs `operation` and waits at most `timeout` for it. Meeting work runs at
+/// utility priority; a dictation's pass, which a person waits on to paste,
+/// asks for `.userInitiated`.
 private func blocking<Value: Sendable>(
     timeout: TimeInterval,
+    priority: TaskPriority = .utility,
     _ operation: @escaping @Sendable () async throws -> Value
 ) -> Result<Value, Error> {
     let semaphore = DispatchSemaphore(value: 0)
     let result = BlockingResult<Value>()
-    let task = Task.detached(priority: .utility) {
+    let task = Task.detached(priority: priority) {
         do {
             result.store(.success(try await operation()))
         } catch {
@@ -293,6 +298,7 @@ private func bridgeCall<Value: Encodable & Sendable>(
     _ prompt: UnsafePointer<CChar>?,
     _ timeoutMs: UInt64,
     _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    priority: TaskPriority = .utility,
     _ operation: @escaping @Sendable (String, String) async throws -> Value
 ) -> UnsafeMutablePointer<CChar>? {
     guard let instructions, let prompt else {
@@ -301,7 +307,7 @@ private func bridgeCall<Value: Encodable & Sendable>(
     }
     let instructionText = String(cString: instructions)
     let promptText = String(cString: prompt)
-    let result = blocking(timeout: TimeInterval(timeoutMs) / 1_000) {
+    let result = blocking(timeout: TimeInterval(timeoutMs) / 1_000, priority: priority) {
         try await operation(instructionText, promptText)
     }
     switch result {
@@ -382,6 +388,7 @@ public func hexAppleIntelligenceText(
     _ instructions: UnsafePointer<CChar>?,
     _ prompt: UnsafePointer<CChar>?,
     _ temperature: Double,
+    _ userInitiated: Bool,
     _ timeoutMs: UInt64,
     _ errorOutput: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutablePointer<CChar>? {
@@ -390,7 +397,12 @@ public func hexAppleIntelligenceText(
         writeError(BridgeError("Apple Intelligence requires macOS 26."), to: errorOutput)
         return nil
     }
-    return bridgeCall(instructions, prompt, timeoutMs, errorOutput) { instructions, prompt in
+    // A dictation's pass is waited on to paste; a meeting's plain-text
+    // retry after a refused guided call is not.
+    return bridgeCall(
+        instructions, prompt, timeoutMs, errorOutput,
+        priority: userInitiated ? .userInitiated : .utility
+    ) { instructions, prompt in
         let text = try await respondText(
             instructions: instructions,
             prompt: prompt,
@@ -402,6 +414,35 @@ public func hexAppleIntelligenceText(
     #else
     writeError(BridgeError("Apple Intelligence requires macOS 26."), to: errorOutput)
     return nil
+    #endif
+}
+
+/// How long a prewarmed session is kept. The system unloads the model about
+/// six seconds after its last use, so Rust prewarms again every five seconds
+/// while a dictation records; each session lives just long enough to overlap
+/// the next and is then released.
+private let prewarmHoldNanoseconds: UInt64 = 6_000_000_000
+
+/// Asks the system to load the on-device model, and cache `instructions`, in
+/// the background, so the pass after a dictation finds it ready. Returns at
+/// once; does nothing before macOS 26 or without FoundationModels.
+@_cdecl("hex_apple_intelligence_prewarm")
+public func hexAppleIntelligencePrewarm(_ instructions: UnsafePointer<CChar>?) {
+    #if canImport(FoundationModels)
+    guard #available(macOS 26.0, *), let instructions else { return }
+    let instructionText = String(cString: instructions)
+    Task.detached(priority: .userInitiated) {
+        let session = LanguageModelSession(
+            model: SystemLanguageModel(
+                useCase: .general,
+                guardrails: .permissiveContentTransformations
+            ),
+            instructions: instructionText
+        )
+        session.prewarm()
+        try? await Task.sleep(nanoseconds: prewarmHoldNanoseconds)
+        withExtendedLifetime(session) {}
+    }
     #endif
 }
 

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use crate::dictation::caret_text::{Keep, bounded_units};
 
 mod live;
+#[cfg(hex_capture)]
+pub(crate) mod paste_target;
 pub(crate) mod probe;
 pub(crate) mod tree;
 pub(crate) mod watch;
@@ -480,6 +482,12 @@ pub fn browser_pages(pid: i32) -> crate::dictation::browser_page::BrowserPages {
         pages.urls.insert(0, url);
     }
     pages
+}
+
+/// The likeliest page URL a browser process shows, read in-process (`AXURL`) without
+/// AppleScript or its Automation prompt (#831). The focused page first, else the main window's.
+pub fn browser_url(pid: i32) -> Option<String> {
+    browser_pages(pid).urls.into_iter().next()
 }
 
 /// Every page a browser and its installed web apps show (`browser_pages`

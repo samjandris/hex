@@ -42,19 +42,18 @@ impl Payload {
         let sheet = if bundle.keyframes.is_empty() {
             None
         } else {
-            if bundle.contact_sheet != "contact-sheet.png" {
+            if bundle.contact_sheet_mime().is_none() {
                 return Err(eyre!("unexpected capture sheet"));
             }
             let path = directory.join(&bundle.contact_sheet);
             let bytes = crate::capture_host::paste_source::read_regular(&path, 32 << 20)
                 .ok_or_else(|| eyre!("capture sheet unavailable"))?;
-            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return Err(eyre!("invalid capture sheet"));
-            }
             Some(if terminal {
                 Sheet::Path(path.display().to_string())
             } else {
-                Sheet::Png(bytes)
+                Sheet::Png(
+                    scrawl_capture::contact_sheet::as_png(&bytes).map_err(|e| eyre!("{e:#}"))?,
+                )
             })
         };
         Ok(Self {
@@ -189,8 +188,10 @@ impl Board for NSPasteboard {
     fn save(&self) -> Result<super::ClipboardSnapshot> {
         capture_clipboard(self)
     }
+    // Annotate's sheet and summary are transient: they stay on this Mac,
+    // out of Universal Clipboard (#4087).
     fn claim(&self) -> isize {
-        self.clearContents()
+        super::macos::this_mac::claim(self)
     }
     fn write(&self, item: Self::Item) -> Result<()> {
         write_items(self, &[item])
@@ -218,7 +219,7 @@ fn transaction<B: Board>(
             if !focused() || board.generation() != owned.unwrap_or(initial) {
                 return Err(eyre!("paste target or clipboard changed"));
             }
-            // clearContents returns *our* ownership count. Reading changeCount
+            // Claiming returns *our* ownership count. Reading changeCount
             // after writeObjects could instead adopt an intervening copy.
             let count = board.claim();
             owned = Some(count);

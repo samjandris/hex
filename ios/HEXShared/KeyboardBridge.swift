@@ -83,6 +83,8 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
     /// Jumps through Hex to iOS Settings › Apps › Hex so Paste from Other Apps can be set to
     /// Allow without hunting through Settings.
     case pasteSettings
+    /// Opens Settings › Keyboard: the bar's Settings tool.
+    case keyboardSettings
     /// Opens Hex at Home: the Hex key menu's Open Hex.
     case home
     case startSession(requestedAt: TimeInterval?)
@@ -93,7 +95,7 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
     )
 
     init?(url: URL) {
-        guard url.scheme == "hex-dictation", url.host == "keyboard" else { return nil }
+        guard url.scheme == "hex-sam-dictation", url.host == "keyboard" else { return nil }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let query = components?.queryItems ?? []
 
@@ -114,6 +116,8 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
             self = .translationSettings
         case "/paste-settings":
             self = .pasteSettings
+        case "/settings":
+            self = .keyboardSettings
         case "/home":
             self = .home
         case "/start":
@@ -133,14 +137,14 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
     /// Opens a page of Hex, starting no session.
     var opensPage: Bool {
         switch self {
-        case .setup, .translationSettings, .pasteSettings, .home: true
+        case .setup, .translationSettings, .pasteSettings, .keyboardSettings, .home: true
         case .startSession, .startRecording: false
         }
     }
 
     var requestedAt: TimeInterval? {
         switch self {
-        case .setup, .translationSettings, .pasteSettings, .home:
+        case .setup, .translationSettings, .pasteSettings, .keyboardSettings, .home:
             nil
         case .startSession(let ts), .startRecording(_, let ts, _):
             ts
@@ -154,7 +158,7 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
 
     var url: URL {
         var components = URLComponents()
-        components.scheme = "hex-dictation"
+        components.scheme = "hex-sam-dictation"
         components.host = "keyboard"
 
         var items: [URLQueryItem] = []
@@ -167,6 +171,9 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
 
         case .pasteSettings:
             components.path = "/paste-settings"
+
+        case .keyboardSettings:
+            components.path = "/settings"
 
         case .home:
             components.path = "/home"
@@ -220,6 +227,15 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// When `message` was written (wall clock). The keyboard says it only for
     /// `messageShownFor` after that; nil (an earlier build's) reads as long past.
     let messageAt: TimeInterval?
+    // Optional on the wire so snapshots from an older app decode as false.
+    private let appDucking: Bool?
+    var appDucksOtherAudio: Bool { appDucking ?? false }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, heartbeat, expiresAt, recordingStartedAt, audioLevel, loudnessDB, jobID
+        case resultID, resultExpiresAt, transcript, message, heard, stages, translationFailure, messageAt
+        case appDucking = "appDucksOtherAudio"
+    }
 
     init(
         state: KeyboardDictationState,
@@ -236,7 +252,8 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         heard: String? = nil,
         stages: DictationStages? = nil,
         translationFailure: TranslationFailure? = nil,
-        messageAt: TimeInterval? = nil
+        messageAt: TimeInterval? = nil,
+        appDucksOtherAudio: Bool = false
     ) {
         self.state = state
         self.heartbeat = heartbeat
@@ -253,6 +270,7 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         self.stages = stages
         self.translationFailure = translationFailure
         self.messageAt = messageAt
+        self.appDucking = appDucksOtherAudio
     }
 
     var effectiveLoudnessDB: Float {
@@ -362,7 +380,8 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
             transcript: transcript,
             heard: heard,
             stages: stages,
-            translationFailure: translationFailure
+            translationFailure: translationFailure,
+            appDucksOtherAudio: appDucksOtherAudio
         )
     }
 
@@ -579,6 +598,13 @@ struct KeyboardBridge {
         nonmutating set {
             defaults?.set(newValue.rawValue, forKey: Key.warmDuration)
         }
+    }
+
+    /// Only a saved non-Off choice opts into warming when Hex opens.
+    var hasExplicitWarmDuration: Bool {
+        guard let raw = defaults?.string(forKey: Key.warmDuration),
+              let duration = WarmSessionDuration(rawValue: raw) else { return false }
+        return duration != .off
     }
 
     func defaultWarmDuration(

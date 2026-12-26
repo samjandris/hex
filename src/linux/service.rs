@@ -388,6 +388,8 @@ pub(crate) enum Control {
     Activate(Activation),
     /// `hex window show`: opens the window at a pane.
     Show(Option<crate::control::Pane>),
+    /// The tray's Remote dictation row: opens Remote dictation settings.
+    ShowRemoteDictation,
     /// `hex window hide`.
     Hide,
     /// Replays the first run in the window, answering whether it opened.
@@ -968,7 +970,7 @@ fn systemctl(arguments: &[&str]) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
+            if !status.success() && !stopped_by_own_restart(arguments, status) {
                 bail!(
                     "systemctl --user {} {unit} failed; inspect `systemctl --user status {unit}`",
                     arguments.join(" ")
@@ -983,6 +985,13 @@ fn systemctl(arguments: &[&str]) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// `systemctl` runs inside Hex's own unit, so a restart's stop job can
+/// SIGTERM it right after it queued the job; the restart is then underway.
+fn stopped_by_own_restart(arguments: &[&str], status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    arguments.contains(&"restart") && status.signal() == Some(libc::SIGTERM)
 }
 
 /// Waits until the started unit answers.
@@ -1170,6 +1179,20 @@ fn write_session_environment() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_killed_by_its_own_stop_job_succeeded() {
+        use std::os::unix::process::ExitStatusExt;
+        let terminated = std::process::ExitStatus::from_raw(libc::SIGTERM);
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        assert!(stopped_by_own_restart(
+            &["--no-block", "restart"],
+            terminated
+        ));
+        assert!(stopped_by_own_restart(&["restart"], terminated));
+        assert!(!stopped_by_own_restart(&["--no-block", "restart"], failed));
+        assert!(!stopped_by_own_restart(&["start"], terminated));
+    }
 
     #[test]
     fn frames_round_trip_and_reject_oversized_input() {

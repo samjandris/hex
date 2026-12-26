@@ -17,13 +17,14 @@ extension KeyboardLayout {
         letters: KeyboardLetterLayout = .own,
         hexPlacement placement: HexKeyPlacement,
         dvorakPunctuation: Bool = false,
-        commaPeriodKeys: Bool = false
+        commaPeriodKeys: Bool = false,
+        noCommaKey: Bool = false
     ) -> (keys: [KeyboardKey], split: SplitGeometry) {
         typealias G = SplitGeometry
         // Dvorak splits like the other layouts, delete ending row 3 (Apple's split Dvorak unobserved).
-        let rows = characterRows(for: layer, language: language, letters: letters)
-        // Settings › Labs › Dvorak punctuation, as on the joined keyboard: a URL, email or
-        // web search field keeps its own `.` key, so its row 1 stays Apple's.
+        let rows = characterRows(for: layer, language: language, letters: letters, noComma: noCommaKey)
+        // Settings › Labs › Dvorak punctuation: on the split keyboard, a URL, email or web search
+        // field keeps its field-specific punctuation beside space, so its row 1 stays Apple's.
         let punctuation = layer == .letters && letters == .dvorak && dvorakPunctuation
         let punctuationRow = punctuation && field == .text
         let left = inset + m.side
@@ -51,10 +52,10 @@ extension KeyboardLayout {
             return (leftStart + CGFloat(l.count) * p - G.gap, rStart)
         }
 
-        // The number row: 1 to 5 and 6 to 0 over row 1's halves.
-        let numberRow = drawsNumberRow(m, layer: layer)
+        // The number row over row 1's halves: 1 to 5 and 6 to 0 (the 123 page's symbols alike).
+        let numberRow = drawsNumberRow(m)
         if numberRow {
-            _ = addRow(numberRowDigits, row: numberRowIndex, leftStart: left, rightEnd: right)
+            _ = addRow(numberRowKeys(for: layer, language: language), row: numberRowIndex, leftStart: left, rightEnd: right)
         }
 
         // Rows 1 and 2: row 2 sits half a key in from each side. With the experiment, comma and
@@ -137,7 +138,9 @@ extension KeyboardLayout {
         // Settings › Labs › Comma and period keys: a comma just left of the left half's
         // space bar and a period just right of the right half's, taking their width from the
         // bars, where each still holds a letter-wide key and a space besides it.
-        if commaPeriodKeys { Self.addSplitCommaPeriodKeys(to: &drawn, keyWidth: G.keyWidth, gap: G.gap) }
+        if commaPeriodKeys {
+            Self.addSplitCommaPeriodKeys(to: &drawn, keyWidth: G.keyWidth, gap: G.gap, comma: !noCommaKey)
+        }
 
         // Touch targets: each half tiles from its side to half a gap past its inner key; the
         // middle between the halves is no key's.
@@ -163,13 +166,7 @@ extension KeyboardLayout {
             }
         }
         if placement.isInStrip {
-            let height = m.stripPillHeight
-            let hexWidth: CGFloat = 44
-            let hx = placement == .stripLeading ? left : right - hexWidth
-            let frame = CGRect(x: hx, y: m.stripTop + m.stripInset, width: hexWidth, height: height)
-            let target = frame.insetBy(dx: -4, dy: -4)
-            let hitFrame = CGRect(x: target.minX, y: target.minY, width: target.width, height: top - target.minY)
-            keys.append(KeyboardKey(kind: .hex, row: -1, frame: frame, hitFrame: hitFrame, label: "hex"))
+            keys.append(stripHexKey(width: width, metrics: m, inset: inset, placement: placement))
         }
         return (keys, SplitGeometry(leftEdge: leftEdge, rightEdge: rightEdge))
     }

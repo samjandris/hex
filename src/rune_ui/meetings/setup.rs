@@ -3,12 +3,11 @@
 //! a call starts, Calendar), and Turn on Meetings as its one action. Each
 //! row acts in place, so nothing waits for a second screen.
 
+use crate::rune_ui::lists::row_button;
 use rune::{El, col, row, text};
 
-use super::super::controls::{
-    ButtonKind, DESCRIPTION, METRICS, Paint, button, card, icon_row, icon_toggle_row,
-};
-use super::super::lists::{allowed, permission_control};
+use super::super::controls::{ButtonKind, METRICS, Paint, button, card, icon_row, icon_toggle_row};
+use super::super::lists::{allowed, permission_control, setup_header};
 use super::super::platform::{CalendarRequest, PlatformRequest};
 use super::super::{Ui, icons};
 use crate::app_settings::{MeetingPolicy, MeetingRetention};
@@ -19,73 +18,58 @@ use crate::desktop::onboarding::{PermissionAction, PermissionKind};
 /// The setup column: header, the setup card, Turn on Meetings, and where
 /// transcripts are kept, centred in the pane.
 pub(in crate::rune_ui) fn setup(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
-    let header = col()
-        .key("header")
-        .center()
-        .child(
-            rune::el()
-                .key("badge")
-                .size(40.0, 40.0)
-                .mb(METRICS.row_px)
-                .radius(p.k.radius.lg)
-                .fill(p.k.c.layer_01)
-                .center()
-                .child(
-                    rune::icon(super::super::sidebar::Pane::Meetings.icon(), 20.0)
-                        .key("icon")
-                        .color(p.k.c.icon_faint),
-                )
-                .a11y_hidden(),
-        )
-        .child(
-            text(tr("Transcribe your meetings"))
-                .key("title")
-                .role("heading")
-                .font(p.display())
-                .color(p.text()),
-        )
-        .child(
-            text(tr(
-                "Records your mic and call audio locally. No bots join your calls.",
-            ))
-            .key("hint")
-            .mt(4.0)
-            .font(DESCRIPTION)
-            .color(p.muted())
-            .align(rune::Align::Center)
-            .wrap()
-            .w(METRICS.setup_w),
-        );
-    col()
-        .key("meetings-setup")
-        .grow(1.0)
-        .shrink()
-        .center()
-        .pb(METRICS.section_gap * 2.0)
+    let header = setup_header(
+        p,
+        super::super::sidebar::Pane::Meetings.icon(),
+        tr("Transcribe your meetings"),
+        tr("Records your mic and call audio locally. No bots join your calls."),
+    );
+    let column = col()
+        .key("column")
+        .w_full()
+        .max_w(METRICS.setup_w)
+        .gap(METRICS.section_gap)
+        .child(header)
+        .child(card(p, "setup", rows(ui, p, layer)))
         .child(
             col()
-                .key("column")
-                .w(METRICS.setup_w)
-                .gap(METRICS.section_gap)
-                .child(header)
-                .child(card(p, "setup", rows(ui, p, layer)))
-                .child(
-                    col()
-                        .key("foot")
-                        .center()
-                        .gap(METRICS.row_px)
-                        .child(button(
-                            p,
-                            "meetings-turn-on",
-                            tr("Turn on Meetings"),
-                            ButtonKind::Primary,
-                            |ui: &mut Ui, _| {
-                                ui.update(|settings| settings.meetings.enabled = true);
-                            },
-                        ))
-                        .child(kept_note(ui, p)),
-                ),
+                .key("foot")
+                .center()
+                .gap(METRICS.row_px)
+                // What is kept, then the action that accepts it.
+                .child(kept_note(ui, p))
+                .child(button(
+                    p,
+                    "meetings-turn-on",
+                    tr("Turn on Meetings"),
+                    ButtonKind::Primary,
+                    |ui: &mut Ui, _| {
+                        ui.update(|settings| settings.meetings.enabled = true);
+                    },
+                )),
+        );
+    if p.viewport.1 > 0.0 && p.viewport.1 < 540.0 {
+        super::super::scroll_body(
+            p.k,
+            "meetings-setup-scroll",
+            col()
+                .key("meetings-setup")
+                .w_full()
+                .px(METRICS.gutter)
+                .py(METRICS.section_gap)
+                .items_center()
+                .child(column),
         )
+    } else {
+        col()
+            .key("meetings-setup")
+            .grow(1.0)
+            .shrink()
+            .px(METRICS.gutter)
+            .center()
+            .pb(METRICS.section_gap * 2.0)
+            .child(column)
+    }
 }
 
 /// System audio where the OS asks for it, When a call starts, and Calendar
@@ -169,7 +153,7 @@ fn call_start_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     icon_row(
         p,
         "setup-call-start",
-        super::super::platform_settings::call_icon(),
+        &super::super::icons::CALL,
         tr("When a call starts"),
         None,
         control,
@@ -183,7 +167,7 @@ fn calendar_rows(ui: &Ui, p: Paint) -> Vec<El> {
     let control = if connected {
         allowed(p, "setup-calendar-connected", tr("Connected"))
     } else if view.access.blocked() {
-        button(
+        row_button(
             p,
             "setup-calendar-privacy",
             tr("Open settings"),
@@ -195,7 +179,7 @@ fn calendar_rows(ui: &Ui, p: Paint) -> Vec<El> {
             },
         )
     } else {
-        button(
+        row_button(
             p,
             "setup-calendar-connect",
             if view.connecting {

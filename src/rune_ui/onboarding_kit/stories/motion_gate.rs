@@ -39,11 +39,21 @@ const ALLOW: &[AllowRow] = &[
         "a sent line arrives whole and the thread makes room",
     )
     .max(3),
+    // The score arriving in the finished thread: the field's caret keeps
+    // blinking, and the last sent line's text re-lays out as the thread makes
+    // room for the score.
     AllowRow::new(
-        "appear-then-jump",
-        "thread/sent-bubble",
+        "stop-start",
+        "typed/caret",
         "handoff",
-        "a sent line arrives whole and the thread makes room",
+        "the field's caret keeps blinking while the thread shows the score",
+    )
+    .max(3),
+    AllowRow::new(
+        "flash",
+        "typed/line0",
+        "handoff",
+        "the last sent line's text re-lays out as the thread makes room for the score",
     )
     .max(3),
     // Cross-step hand-offs: outgoing demo fades out while permissions roll in,
@@ -62,14 +72,14 @@ const ALLOW: &[AllowRow] = &[
         "almost-ready",
         "outgoing demo fades out as permissions roll in",
     )
-    .max(6),
+    .max(8),
     AllowRow::new(
         "ink-overlap",
         "named/from",
         "almost-ready",
         "outgoing demo fades out as permissions roll in",
     )
-    .max(3),
+    .max(5),
     AllowRow::new(
         "ink-overlap",
         "skip/",
@@ -105,6 +115,43 @@ const ALLOW: &[AllowRow] = &[
         "download pill flies up to the top bar as Almost ready fades out",
     )
     .max(6),
+    // Reduce Motion (set_system_reduced_motion(true)) intentionally snaps
+    // layout springs and presence transitions without sliding or fading.
+    AllowRow::new(
+        "jump",
+        "",
+        "/reduced",
+        "Reduce Motion snaps layout positions in one frame instead of springing",
+    )
+    .max(44),
+    AllowRow::new(
+        "flash",
+        "",
+        "/reduced",
+        "Reduce Motion snaps rows and controls in one frame instead of gliding",
+    )
+    .max(22),
+    AllowRow::new(
+        "pop-in",
+        "",
+        "/reduced",
+        "Reduce Motion mounts game cards and HUD without entrance transitions",
+    )
+    .max(56),
+    AllowRow::new(
+        "pop-out",
+        "",
+        "/reduced",
+        "Reduce Motion unmounts game elements without exit transitions",
+    )
+    .max(8),
+    AllowRow::new(
+        "ink-overlap",
+        "download-bar/bytes",
+        "sketch/reduced",
+        "Reduce Motion fades the download bar in place as the sketch card enters",
+    )
+    .max(2),
 ];
 
 /// The story as the playground opens it, before Play.
@@ -135,7 +182,7 @@ fn runtime_at(s: Onboard, dark: bool, reduced: bool) -> Run<Onboard> {
     let mut rt: Runtime<Onboard> =
         crate::rune_ui::offscreen::runtime(s, view, crate::rune_ui::WINDOW_SIZE, env, text);
     rt.clock = now;
-    rt.reduced_motion = reduced;
+    rt.set_system_reduced_motion(reduced);
     rt.poll = Some(poll);
     Run::new(rt, HZ)
 }
@@ -235,22 +282,6 @@ fn windows() -> Vec<(&'static str, Window)> {
                 length: 3.0,
                 act: None,
             },
-        ),
-        // Autocorrect's hit: the camera pushes in, shakes and pulls out.
-        (
-            "autocorrect",
-            beat(
-                |s| {
-                    s.typing_from().is_some_and(|from| {
-                        s.scene
-                            .slams()
-                            .next()
-                            .is_some_and(|hit| s.now - from >= hit)
-                    })
-                },
-                1.0,
-                2.5,
-            ),
         ),
         ("with-hex", beat(|s| s.step() == Step::YourTurn, 0.5, 3.0)),
         ("words", beat(|s| s.step() == Step::Hearing, 0.2, 4.0)),

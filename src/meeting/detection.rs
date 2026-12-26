@@ -87,6 +87,12 @@ pub struct MeetingCandidate {
     /// code), so two calls in one app are told apart (#1113).
     #[serde(default)]
     pub call: Option<String>,
+    /// The call service web app the browser on the microphone was started as
+    /// (a Teams PWA on Linux, #3872). It only labels the call: the browser's
+    /// other windows share that process, so the key, answer, and wait stay
+    /// the browser's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_app: Option<String>,
 }
 
 /// A website or app whose calls share one answer (Ask each time, Record
@@ -126,6 +132,7 @@ impl MeetingCandidate {
             site: None,
             application_name: None,
             call: None,
+            web_app: None,
         }
     }
 
@@ -159,9 +166,11 @@ impl MeetingCandidate {
     fn app_label(&self) -> Option<String> {
         match self.source {
             MeetingSource::Manual => None,
-            MeetingSource::BrowserCall => {
-                self.site.clone().or_else(|| self.application_name.clone())
-            }
+            MeetingSource::BrowserCall => self
+                .site
+                .clone()
+                .or_else(|| self.web_app.clone())
+                .or_else(|| self.application_name.clone()),
             source => Some(source.label().into()),
         }
     }
@@ -172,7 +181,10 @@ impl MeetingCandidate {
             return self.title.clone();
         }
         match self.source {
-            MeetingSource::BrowserCall => match (&self.site, &self.application_name) {
+            MeetingSource::BrowserCall => match (
+                &self.site,
+                self.web_app.as_ref().or(self.application_name.as_ref()),
+            ) {
                 (Some(site), _) => format!("{site} call detected"),
                 (None, Some(application)) => format!("{application} call detected"),
                 (None, None) => "Call detected".into(),
@@ -571,6 +583,9 @@ pub fn candidate_from_microphone(
         candidate.application = Some(canonical_bundle.into());
         candidate.application_name = Some(application_name);
         candidate.site = site;
+        if candidate.site.is_none() {
+            name_after_web_app(&mut candidate, application.call_web_app_name());
+        }
         return Some(candidate);
     }
     let (source, title) = desktop_call_app(canonical_bundle)?;
@@ -578,6 +593,15 @@ pub fn candidate_from_microphone(
     candidate.application = Some(canonical_bundle.into());
     candidate.application_name = Some(application_name);
     Some(candidate)
+}
+
+/// Labels a browser call with no page after the call service web app its
+/// browser was started as (a Teams PWA on Linux, #3872). Only the offer
+/// headline and the app label change, never the title: the browser's other
+/// windows share that process, so the hint may be wrong, and the call keeps
+/// the browser's key, answer, and 20 s wait, and never records automatically.
+fn name_after_web_app(candidate: &mut MeetingCandidate, web_app: Option<String>) {
+    candidate.web_app = web_app.filter(|name| !name.trim().is_empty());
 }
 
 /// The last page a browser showed while it held the microphone. The call's
@@ -629,12 +653,13 @@ impl BrowserPageMemory {
 }
 
 fn is_browser_application(application_lower: &str) -> bool {
-    // Arc's, Aside's, Dia's, and Zen's names are too short or too common to
-    // match as a substring: `Citizen`, `Seaside`, `Media`, and `Zendesk` are
-    // not browsers.
+    // Arc's, Aside's, Dia's, Yab's, and Zen's names are too short or too
+    // common to match as a substring: `Citizen`, `Seaside`, `Media`, and
+    // `Zendesk` are not browsers.
     application_lower == "arc"
         || application_lower == "aside"
         || application_lower == "dia"
+        || application_lower == "yab"
         || application_lower == "zen"
         || application_lower.starts_with("zen ")
         || [
@@ -665,6 +690,7 @@ fn context_matches_browser(
         "company.thebrowser.Browser" => lower == "arc",
         "at.studio.AsideBrowser" => lower == "aside",
         "company.thebrowser.dia" => lower == "dia",
+        "dev.serafim.fast" => lower == "yab",
         "com.vivaldi.Vivaldi" => lower.contains("vivaldi"),
         "net.imput.helium" => lower.contains("helium"),
         "com.ardia.browser" => lower.contains("ardia"),
@@ -687,6 +713,7 @@ fn candidate(source: MeetingSource, identity: &str, title: &str) -> MeetingCandi
         site: None,
         application_name: None,
         call: None,
+        web_app: None,
     }
 }
 
@@ -700,9 +727,8 @@ fn opaque_key(source: MeetingSource, identity: &str) -> String {
 /// The page that names the call a browser shows, from every page its windows
 /// expose: the first address that names a call, else the first address, and a
 /// title that names a call outranks another window's address. Windows makes
-/// this choice over its browsers' UI Automation pages; macOS makes the same
-/// one over its Accessibility pages.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+/// this choice over its browsers' UI Automation pages, macOS over its
+/// Accessibility pages, and Linux over its AT-SPI pages.
 pub fn call_page(pages: &BrowserPages) -> (Option<Url>, Option<String>) {
     let (url, title) = crate::dictation::browser_page::choose(
         pages,
@@ -740,7 +766,6 @@ pub fn front_tab_or_call_page(
 }
 
 /// An http(s) page address.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn web_url(url: &str) -> Option<Url> {
     Url::parse(url)
         .ok()
@@ -749,13 +774,11 @@ fn web_url(url: &str) -> Option<Url> {
 
 /// Whether a page address is a call this detection knows: a Google Meet
 /// call or another known call site.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn names_call(url: &Url) -> bool {
     is_google_meet_call(url) || site_call(url).is_some()
 }
 
 /// Whether a browser tab's title names a call (a Google Meet call's).
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn title_names_call(title: &str) -> bool {
     is_google_meet_call_title(title)
 }
@@ -775,6 +798,7 @@ pub(crate) const BROWSER_TITLE_SUFFIXES: &[&str] = &[
     " - Brave",
     " - Brave Browser",
     " - Google Chrome",
+    " - Chromium",
     " — Mozilla Firefox",
     " - Microsoft Edge",
     " - Safari",
@@ -879,7 +903,9 @@ mod tests {
 
     fn context(application: &str, url: Option<&str>, title: &str) -> ContextSnapshot {
         ContextSnapshot {
+            mode: None,
             transcription_model: None,
+            heard_language: None,
             application: Some(application.into()),
             browser_url: url.map(|url| Url::parse(url).unwrap()),
             window_title: Some(title.into()),
@@ -1335,6 +1361,29 @@ mod tests {
     }
 
     #[test]
+    fn a_slack_audio_clip_is_not_offered_but_a_sustained_huddle_is() {
+        // Slack's desktop app holds the microphone for audio clips too (#4166).
+        let slack = slack_huddle();
+        assert_eq!(slack.required_stability(), BROWSER_STABLE_FOR);
+        let mut watch = Watch::new();
+        assert!(watch.run(Some(&slack), &[], 19_500).is_empty());
+        assert_eq!(watch.run(Some(&slack), &[], 1_000).len(), 1);
+
+        // A Slack page counts only on a huddle address, so it keeps 2 s.
+        let web = candidate_from_microphone(
+            &brave(),
+            &context(
+                "Brave Browser",
+                Some("https://app.slack.com/huddle/T1/C1"),
+                "Slack",
+            ),
+        )
+        .unwrap();
+        assert_eq!(web.source, MeetingSource::SlackHuddle);
+        assert_eq!(web.required_stability(), STABLE_FOR);
+    }
+
+    #[test]
     fn a_messenger_voice_clip_is_not_offered_but_a_sustained_call_is() {
         let page = context(
             "Brave Browser",
@@ -1545,8 +1594,13 @@ mod tests {
         let first = watch.detector.open_offer().unwrap();
         watch.detector.offer_timed_out(first);
         assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
+        // A microphone that drops a check or two (a device switch, a
+        // Bluetooth link settling) is the same call: not offered again (#3873).
+        assert!(watch.run(None, &[], 2_000).is_empty());
+        assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
+        assert_eq!(watch.detector.open_offer(), None);
         // Joining releases and retakes the microphone: offered again.
-        assert!(watch.run(None, &[], 500).is_empty());
+        assert!(watch.run(None, &[], 3_500).is_empty());
         assert_eq!(
             watch.stable(&meet, &[]),
             Some(Detection::Offer(meet.clone()))
@@ -1556,7 +1610,7 @@ mod tests {
         // cannot shorten this offer's snooze.
         assert_ne!(watch.detector.open_offer(), Some(first));
         watch.detector.offer_timed_out(first);
-        assert!(watch.run(None, &[], 500).is_empty());
+        assert!(watch.run(None, &[], 3_500).is_empty());
         assert!(watch.run(Some(&meet), &[], 10_000).is_empty());
     }
 
@@ -1682,6 +1736,20 @@ mod tests {
             huddle.application.as_deref(),
             Some("com.tinyspeck.slackmacgap")
         );
+
+        let blood_slack = ActiveMicrophoneApplication {
+            pid: 31808,
+            bundle_id: "anomaly.blood-slack".into(),
+            name: "Blood Slack".into(),
+        };
+        let blood_huddle =
+            candidate_from_microphone(&blood_slack, &ContextSnapshot::default()).unwrap();
+        assert_eq!(blood_huddle.source, MeetingSource::SlackHuddle);
+        assert_eq!(
+            blood_huddle.application.as_deref(),
+            Some("com.tinyspeck.slackmacgap")
+        );
+        assert_eq!(blood_huddle.application_name.as_deref(), Some("Slack"));
 
         let zoom_helper = ActiveMicrophoneApplication {
             pid: 9010,
@@ -2592,6 +2660,48 @@ mod tests {
         );
     }
 
+    /// A Chrome process started as the Teams web app also runs every Chrome
+    /// window opened later, so a call it holds may be a Meet tab: the web
+    /// app only labels the call, which stays Chrome's and keeps no title of
+    /// its own (#3872).
+    #[test]
+    fn a_web_app_labels_a_browser_call_but_never_makes_it_the_service_s() {
+        let mut call = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
+        name_after_web_app(&mut call, Some("Microsoft Teams".into()));
+        assert_eq!(call.offer_title(), "Microsoft Teams call detected");
+        let start = call.recording_start();
+        assert_eq!(
+            start.title, None,
+            "a calendar or notes title may still name it"
+        );
+        assert_eq!(start.title_source, crate::meeting::TitleSource::Call);
+        assert!(!call.named);
+        assert_eq!(start.app.as_deref(), Some("Microsoft Teams"));
+        assert_eq!(call.source, MeetingSource::BrowserCall);
+        let provider = call.provider().unwrap();
+        assert_eq!(
+            (provider.key.as_str(), provider.label.as_str()),
+            ("com.brave.Browser", "Brave Browser"),
+            "the browser's answer, not Teams'"
+        );
+        assert!(!call.can_always_record());
+        assert_eq!(call.required_stability(), BROWSER_STABLE_FOR);
+        let always_teams = [choice("com.microsoft.teams2", MeetingPolicy::AlwaysRecord)];
+        assert_eq!(
+            call.policy(&always_teams, MeetingPolicy::Ask),
+            MeetingPolicy::Ask
+        );
+
+        let mut unnamed = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
+        name_after_web_app(&mut unnamed, None);
+        assert_eq!(unnamed.web_app, None);
+        assert_eq!(unnamed.offer_title(), "Brave Browser call detected");
+        assert_eq!(
+            unnamed.recording_start().app.as_deref(),
+            Some("Brave Browser")
+        );
+    }
+
     fn choice(key: &str, policy: MeetingPolicy) -> MeetingProviderChoice {
         MeetingProviderChoice {
             key: key.into(),
@@ -2704,19 +2814,16 @@ mod tests {
 
     #[test]
     fn always_record_starts_after_the_same_stability_time_as_an_offer() {
-        let slack = slack_huddle();
-        let always = [choice(
-            "com.tinyspeck.slackmacgap",
-            MeetingPolicy::AlwaysRecord,
-        )];
+        let zoom = zoom();
+        let always = [choice("us.zoom.xos", MeetingPolicy::AlwaysRecord)];
         let mut watch = Watch::new();
-        assert!(watch.run(Some(&slack), &always, 2_000).is_empty());
+        assert!(watch.run(Some(&zoom), &always, 2_000).is_empty());
         assert_eq!(
-            watch.run(Some(&slack), &always, 500),
-            [(2_000, Detection::Record(slack.clone()))]
+            watch.run(Some(&zoom), &always, 500),
+            [(2_000, Detection::Record(zoom.clone()))]
         );
         // Stopped mid-call: the call stays snoozed while it uses the microphone.
-        assert!(watch.run(Some(&slack), &always, 10_000).is_empty());
+        assert!(watch.run(Some(&zoom), &always, 10_000).is_empty());
 
         // Browser pages still need about 20 s on the microphone.
         let problems = candidate_from_microphone(
@@ -2740,20 +2847,20 @@ mod tests {
     /// recorded, which would record every page.
     #[test]
     fn the_default_answers_calls_without_their_own() {
-        let slack = slack_huddle();
+        let zoom = zoom();
         let mut watch = Watch::new();
         watch.default = MeetingPolicy::AlwaysRecord;
         assert_eq!(
-            watch.run(Some(&slack), &[], 2_500).pop().unwrap().1,
-            Detection::Record(slack.clone())
+            watch.run(Some(&zoom), &[], 2_500).pop().unwrap().1,
+            Detection::Record(zoom.clone())
         );
 
         let mut watch = Watch::new();
         watch.default = MeetingPolicy::AlwaysRecord;
-        let ask = [choice("com.tinyspeck.slackmacgap", MeetingPolicy::Ask)];
+        let ask = [choice("us.zoom.xos", MeetingPolicy::Ask)];
         assert_eq!(
-            watch.run(Some(&slack), &ask, 2_500).pop().unwrap().1,
-            Detection::Offer(slack.clone())
+            watch.run(Some(&zoom), &ask, 2_500).pop().unwrap().1,
+            Detection::Offer(zoom.clone())
         );
 
         let unknown = candidate_from_microphone(&brave(), &ContextSnapshot::default()).unwrap();
@@ -2766,56 +2873,44 @@ mod tests {
 
         let mut watch = Watch::new();
         watch.default = MeetingPolicy::NeverOffer;
-        assert!(watch.run(Some(&slack), &[], 8_000).is_empty());
-        let always = [choice(
-            "com.tinyspeck.slackmacgap",
-            MeetingPolicy::AlwaysRecord,
-        )];
+        assert!(watch.run(Some(&zoom), &[], 8_000).is_empty());
+        let always = [choice("us.zoom.xos", MeetingPolicy::AlwaysRecord)];
         let mut watch = Watch::new();
         watch.default = MeetingPolicy::NeverOffer;
         assert_eq!(
-            watch.run(Some(&slack), &always, 2_500).pop().unwrap().1,
-            Detection::Record(slack)
+            watch.run(Some(&zoom), &always, 2_500).pop().unwrap().1,
+            Detection::Record(zoom)
         );
     }
 
     #[test]
     fn never_offer_and_snoozed_calls_never_start() {
-        let slack = slack_huddle();
-        let never = [choice(
-            "com.tinyspeck.slackmacgap",
-            MeetingPolicy::NeverOffer,
-        )];
+        let zoom = zoom();
+        let never = [choice("us.zoom.xos", MeetingPolicy::NeverOffer)];
         let mut watch = Watch::new();
-        assert!(watch.run(Some(&slack), &never, 8_000).is_empty());
+        assert!(watch.run(Some(&zoom), &never, 8_000).is_empty());
 
         // Offered and dismissed, then switched to Always record mid-call.
         let mut watch = Watch::new();
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
         assert_eq!(
-            watch.run(Some(&slack), &[], 500),
-            [(2_000, Detection::Offer(slack.clone()))]
+            watch.run(Some(&zoom), &[], 500),
+            [(2_000, Detection::Offer(zoom.clone()))]
         );
-        let always = [choice(
-            "com.tinyspeck.slackmacgap",
-            MeetingPolicy::AlwaysRecord,
-        )];
+        let always = [choice("us.zoom.xos", MeetingPolicy::AlwaysRecord)];
         assert!(watch.run(None, &always, 20_000).is_empty());
-        assert!(watch.run(Some(&slack), &always, 8_000).is_empty());
+        assert!(watch.run(Some(&zoom), &always, 8_000).is_empty());
         // Don't offer, then Always record, while the call stays on the
         // microphone well past the snooze reset: still nothing.
-        let never = [choice(
-            "com.tinyspeck.slackmacgap",
-            MeetingPolicy::NeverOffer,
-        )];
-        assert!(watch.run(Some(&slack), &never, 120_000).is_empty());
-        assert!(watch.run(Some(&slack), &always, 8_000).is_empty());
+        let never = [choice("us.zoom.xos", MeetingPolicy::NeverOffer)];
+        assert!(watch.run(Some(&zoom), &never, 120_000).is_empty());
+        assert!(watch.run(Some(&zoom), &always, 8_000).is_empty());
         // The next call, after a minute off the microphone, records.
         watch.run(None, &always, 61_000);
-        assert!(watch.run(Some(&slack), &always, 2_000).is_empty());
+        assert!(watch.run(Some(&zoom), &always, 2_000).is_empty());
         assert_eq!(
-            watch.run(Some(&slack), &always, 500).pop().unwrap().1,
-            Detection::Record(slack)
+            watch.run(Some(&zoom), &always, 500).pop().unwrap().1,
+            Detection::Record(zoom)
         );
     }
 
@@ -2888,15 +2983,15 @@ mod tests {
 
     #[test]
     fn a_slow_loop_still_ends_a_snooze_after_a_minute() {
-        let slack = slack_huddle();
+        let zoom = zoom();
         let mut watch = Watch::new();
-        assert!(watch.run_every(Some(&slack), &[], 2_700, 900).is_empty());
-        assert_eq!(watch.run_every(Some(&slack), &[], 900, 900).len(), 1);
+        assert!(watch.run_every(Some(&zoom), &[], 2_700, 900).is_empty());
+        assert_eq!(watch.run_every(Some(&zoom), &[], 900, 900).len(), 1);
         assert!(watch.run_every(None, &[], 54_000, 900).is_empty());
-        assert!(watch.run_every(Some(&slack), &[], 2_700, 900).is_empty());
+        assert!(watch.run_every(Some(&zoom), &[], 2_700, 900).is_empty());
         watch.run_every(None, &[], 63_000, 900);
-        assert!(watch.run_every(Some(&slack), &[], 2_700, 900).is_empty());
-        assert_eq!(watch.run_every(Some(&slack), &[], 900, 900).len(), 1);
+        assert!(watch.run_every(Some(&zoom), &[], 2_700, 900).is_empty());
+        assert_eq!(watch.run_every(Some(&zoom), &[], 900, 900).len(), 1);
     }
 
     #[test]
@@ -2985,47 +3080,47 @@ mod tests {
 
     #[test]
     fn a_gap_with_the_app_absent_counts_as_absence() {
-        let slack = slack_huddle();
+        let zoom = zoom();
         let mut watch = Watch::new();
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
-        assert_eq!(watch.run(Some(&slack), &[], 500).len(), 1);
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
+        assert_eq!(watch.run(Some(&zoom), &[], 500).len(), 1);
         // The Mac slept, or Meetings was off, for a while; the call is over.
         watch.skip(120_000);
         assert!(watch.run(None, &[], 500).is_empty());
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
-        assert_eq!(watch.run(Some(&slack), &[], 500).len(), 1);
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
+        assert_eq!(watch.run(Some(&zoom), &[], 500).len(), 1);
 
         // Still on the microphone after the gap: still the same call.
         watch.skip(120_000);
-        assert!(watch.run(Some(&slack), &[], 10_000).is_empty());
+        assert!(watch.run(Some(&zoom), &[], 10_000).is_empty());
     }
 
     #[test]
     fn a_recorded_call_that_left_the_microphone_is_not_snoozed_for_another_minute() {
-        let slack = slack_huddle();
+        let zoom = zoom();
         let mut watch = Watch::new();
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
-        assert_eq!(watch.run(Some(&slack), &[], 500).len(), 1);
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
+        assert_eq!(watch.run(Some(&zoom), &[], 500).len(), 1);
         // Recorded for an hour; the app left the microphone after 5 minutes,
         // so the first pass after Stop already ends the snooze.
         watch.skip(3_600_000);
         assert!(watch.run(None, &[], 500).is_empty());
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
-        assert_eq!(watch.run(Some(&slack), &[], 500).len(), 1);
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
+        assert_eq!(watch.run(Some(&zoom), &[], 500).len(), 1);
 
         // While the recording sees the app on the microphone, the snooze
         // counts from the last such moment.
         let mut watch = Watch::new();
-        watch.run(Some(&slack), &[], 2_500);
+        watch.run(Some(&zoom), &[], 2_500);
         watch.skip(97_500);
         watch
             .detector
             .keep_snooze_alive_at(watch.base + Duration::from_millis(watch.elapsed_ms));
         assert!(watch.run(None, &[], 59_500).is_empty());
-        assert!(watch.run(Some(&slack), &[], 5_000).is_empty());
+        assert!(watch.run(Some(&zoom), &[], 5_000).is_empty());
         assert!(watch.run(None, &[], 61_000).is_empty());
-        assert!(watch.run(Some(&slack), &[], 2_000).is_empty());
-        assert_eq!(watch.run(Some(&slack), &[], 500).len(), 1);
+        assert!(watch.run(Some(&zoom), &[], 2_000).is_empty());
+        assert_eq!(watch.run(Some(&zoom), &[], 500).len(), 1);
     }
 
     fn banshee_page() -> ContextSnapshot {
@@ -3230,6 +3325,30 @@ mod tests {
     }
 
     #[test]
+    fn a_google_meet_call_in_yab_is_read_from_the_main_app() {
+        // YabCore, Yab's embedded Chromium app, holds the microphone, but
+        // the windows and tabs belong to the main app, `dev.serafim.fast`.
+        let core = ActiveMicrophoneApplication {
+            pid: 5430,
+            bundle_id: "dev.serafim.fast.core".into(),
+            name: "YabCore".into(),
+        };
+        assert!(core.is_browser());
+        let meet = candidate_from_microphone(
+            &core,
+            &context(
+                "Yab",
+                Some("https://meet.google.com/abc-defg-hij"),
+                "Meet - Design sync",
+            ),
+        )
+        .unwrap();
+        assert_eq!(meet.source, MeetingSource::GoogleMeet);
+        assert_eq!(meet.application.as_deref(), Some("dev.serafim.fast"));
+        assert_eq!(meet.application_name.as_deref(), Some("Yab"));
+    }
+
+    #[test]
     fn a_google_meet_call_in_dia_records_after_about_two_seconds() {
         // Dia, like Arc, is by The Browser Company but has its own bundle
         // ID; Arc's `company.thebrowser.Browser` does not cover it.
@@ -3324,8 +3443,7 @@ mod tests {
         assert_eq!(watch.detector.open_offer(), None);
         assert_eq!(watch.detector.take_withdrawn_offers(), vec![offer_id]);
 
-        // A stale timeout for that offer must not replace Stopped's 3 s grace
-        // with TimedOut's immediate reset on absence.
+        // A stale timeout for that offer must not replace Stopped's snooze.
         watch.detector.offer_timed_out(offer_id);
         assert!(watch.detector.take_withdrawn_offers().is_empty());
         assert!(watch.run(None, &[], 2_000).is_empty());

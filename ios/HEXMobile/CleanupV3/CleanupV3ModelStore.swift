@@ -6,8 +6,7 @@ import Network
 /// Pinned schema-3 model artifact, atomic folder installer, and content-hashed `.mlmodelc` cache
 /// (`src/dictation/cleanup/model.rs`, `src/dictation/cleanup/v2/mod.rs`, `v2/runtime.rs`).
 ///
-/// Installed strictly in the host app's `Application Support/models/cleanup-v3/` so `HEXKeyboard.appex`
-/// never bundles or memory-maps the ~28.5 MB Core ML package.
+/// The source package stays in the host app. The keyboard can opt into a compiled snapshot.
 nonisolated enum CleanupV3ModelStore {
     struct Artifact: Equatable, Sendable {
         let tag: String
@@ -36,7 +35,7 @@ nonisolated enum CleanupV3ModelStore {
         tag: "model-cleanup-tagger-3",
         asset: "HexCleanupTagger-3-macos.zip",
         bytes: 30_444_561,
-        sha256: "7fe0c6d2d0330ad0ed7ceaf82c518cef4c04b12b28dfd12490a7dca9cdc1f603",
+        sha256: KeyboardCleanupModel.archiveSHA256,
         root: "cleanup-v3",
         name: "HexCleanupTagger-3-macos"
     )
@@ -324,9 +323,24 @@ nonisolated enum CleanupV3ModelStore {
         }
     }
 
+    /// Whether a cleanup model download may start now: the person's opt-in from Settings ›
+    /// Dictation › Download on cellular, or an unmetered connection. `--simulate-cellular`
+    /// (simulator scenes) reads as cellular.
+    static func mayDownload(allowsCellular: Bool, simulatedCellular: Bool, unmetered: Bool) -> Bool {
+        allowsCellular || (!simulatedCellular && unmetered)
+    }
+
     static func defaultMayDownload() async -> Bool {
-        if ProcessInfo.processInfo.arguments.contains("--simulate-cellular") {
-            return false
+        // Settings › Dictation › Download on cellular: an explicit opt-in downloads on any
+        // connection, so a cellular-only iPhone still gets the model.
+        let allowsCellular = CleanupTaggerSettings().allowCellularDownload
+        let simulatedCellular = ProcessInfo.processInfo.arguments.contains("--simulate-cellular")
+        if allowsCellular || simulatedCellular {
+            return mayDownload(
+                allowsCellular: allowsCellular,
+                simulatedCellular: simulatedCellular,
+                unmetered: false
+            )
         }
         let monitor = NWPathMonitor()
         defer { monitor.cancel() }
@@ -344,7 +358,11 @@ nonisolated enum CleanupV3ModelStore {
             }
             monitor.start(queue: DispatchQueue.global(qos: .utility))
         }
-        return unmetered
+        return mayDownload(
+            allowsCellular: false,
+            simulatedCellular: false,
+            unmetered: unmetered
+        )
     }
 
     static func verifyArchive(at archive: URL, artifact: Artifact) throws {

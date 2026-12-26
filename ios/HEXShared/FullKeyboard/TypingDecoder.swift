@@ -181,11 +181,19 @@ nonisolated final class TypingDecoderModel: @unchecked Sendable {
         return best.map(\.text)
     }
 
-    /// Complete a short prefix with the word frequencies, backed by the previous word's
-    /// bigrams when available. Word indices and each bigram row have the same sort order:
-    /// walk only the matching prefix range, creating strings only for contenders.
-    func completions(of prefix: String, after previous: String?, allowing: (String) -> Bool) -> [String] {
-        guard let codes = encode(prefix), (1...6).contains(codes.count) else { return [] }
+    /// Complete a prefix with the word frequencies, backed by the previous word's bigrams
+    /// when available. Word indices and each bigram row have the same sort order: walk only
+    /// the matching prefix range, creating strings only for contenders.
+    ///
+    /// `neural` is the boundary's odds for the word being typed, when the keyboard has them:
+    /// the contenders then rerank by the blended language cost (`TypingLMBlend`), with the
+    /// model's own top whole words that also start with the prefix added. Only a word the
+    /// neural model writes as one token of its own keeps its neural odds, so a piece never
+    /// wins a slot. Nil ranks by the typing model alone, exactly as before.
+    func completions(
+        of prefix: String, after previous: String?, allowing: (String) -> Bool, neural: TypingLMSnapshot? = nil
+    ) -> [String] {
+        guard let codes = encode(prefix), (1...(neural == nil ? 6 : 12)).contains(codes.count) else { return [] }
         var lo = 0, hi = wordCount
         for (depth, code) in codes.enumerated() {
             (lo, hi) = narrow(lo, hi, depth: depth, byte: Int(code))
@@ -202,7 +210,10 @@ nonisolated final class TypingDecoderModel: @unchecked Sendable {
                 if follower(mid) < lo { link = mid + 1 } else { upper = mid }
             }
         }
-        var best: [(rank: Int, text: String)] = []
+        // The neural model weighs a broad pool: the typing model's best few would otherwise
+        // fill both slots before a word it likes better was looked at.
+        let keep = neural == nil ? 2 : 16
+        var best: [(rank: Int, cost: Int, index: Int, text: String)] = []
         var next = link < end ? follower(link) : hi
         for i in lo..<hi {
             let unigram = Int(base.load(fromByteOffset: unigramAt + i, as: UInt8.self))
@@ -214,18 +225,76 @@ nonisolated final class TypingDecoderModel: @unchecked Sendable {
             }
             let rank = cost * 256 + unigram
             guard length(i) > codes.count, length(i) <= codes.count + 8,
-                  best.count < 2 || rank < best[1].rank else { continue }
+                  best.count < keep || rank < best[keep - 1].rank else { continue }
             let text = word(i)
             guard allowing(text) else { continue }
             let at = best.firstIndex { rank < $0.rank } ?? best.count
-            best.insert((rank, text), at: at)
-            if best.count > 2 { best.removeLast() }
+            best.insert((rank, cost, i, text), at: at)
+            if best.count > keep { best.removeLast() }
         }
-        return best.map(\.text)
+        guard let neural else { return best.map(\.text) }
+        return neuralCompletions(best, prefix: prefix, previous: previous, neural: neural, allowing: allowing)
     }
 
-    @inline(__always) private func follower(_ link: Int) -> Int {
+    /// `best`'s completions with the neural model's odds for each whole word blended in, beside
+    /// its own top words that also start with the prefix. The typing model's cost stays the
+    /// word's own; one the neural model writes as several tokens keeps no neural share, but
+    /// still fills a slot when too few words have one (`neuralCompletions` doubles as the
+    /// typing model's own order), so turning the model on never completes a long word worse.
+    private func neuralCompletions(
+        _ best: [(rank: Int, cost: Int, index: Int, text: String)],
+        prefix: String, previous: String?, neural: TypingLMSnapshot, allowing: (String) -> Bool
+    ) -> [String] {
+        var ranked: [(cost: Double, text: String)] = []
+        var seen: Set<String> = []
+        func add(_ word: String, hextm: Double, index: Int) {
+            guard seen.insert(word.lowercased()).inserted,
+                  let logProb = neural.logProb(of: word, rarity: unigramCost(index)) else { return }
+            ranked.append((TypingLMBlend.cost(hextm: hextm, logProb: logProb), word))
+        }
+        for entry in best {
+            add(entry.text, hextm: Double(entry.cost) / 8, index: entry.index)
+        }
+        let lower = prefix.lowercased()
+        for candidate in neural.allTopWords
+        where candidate.text.count > prefix.count && candidate.text.lowercased().hasPrefix(lower) {
+            let word = candidate.text
+            let lowerWord = word.lowercased()
+            guard allowing(word), let i = index(of: lowerWord) else { continue }
+            add(word, hextm: cost(of: lowerWord, after: previous) ?? unigramCost(i), index: i)
+        }
+        var out = Array(ranked.sorted { $0.cost < $1.cost }.prefix(2).map(\.text))
+        var kept = Set(out.map { $0.lowercased() })
+        if out.count < 2 {
+            // A word of several tokens has no single-token odds to blend, so it never entered
+            // `ranked`: fill from the typing model's own order rather than leave a slot empty.
+            for entry in best where out.count < 2 {
+                guard kept.insert(entry.text.lowercased()).inserted else { continue }
+                out.append(entry.text)
+            }
+        }
+        return out
+    }
+
+    @inline(__always) func follower(_ link: Int) -> Int {
         Int(base.loadUnaligned(fromByteOffset: pairWordsAt + 4 * link, as: UInt32.self))
+    }
+
+    /// How often the word comes up, before the list's frequencies are made to add up to 1.
+    @inline(__always) func frequency(_ i: Int) -> Double {
+        Self.frequency[Int(base.load(fromByteOffset: unigramAt + i, as: UInt8.self))]
+    }
+
+    /// The pairs that begin with word `a`: their second words (`follower`) in the list's order.
+    func pairRow(of a: Int) -> Range<Int> {
+        let start = Int(base.loadUnaligned(fromByteOffset: pairRowsAt + 4 * a, as: UInt32.self))
+        let end = Int(base.loadUnaligned(fromByteOffset: pairRowsAt + 4 * (a + 1), as: UInt32.self))
+        return start <= end && end <= bigramCount ? start..<end : 0..<0
+    }
+
+    /// P(second | first) of a pair in `pairRow`.
+    @inline(__always) func pairFrequency(_ link: Int) -> Double {
+        Self.frequency[Int(base.load(fromByteOffset: pairCostsAt + link, as: UInt8.self))]
     }
 
     /// How much of the word list's frequency continues `prefix` with each letter, by letter
@@ -349,7 +418,7 @@ extension TypingDecoderModel {
 /// when known), words are searched in the model's sorted word list with a beam, and a bigram
 /// language model on the word before weighs them. A missed space is tried by splitting the
 /// taps in two. What you typed is replaced only when the best reading beats it by a margin.
-nonisolated struct TypingDecoder {
+nonisolated struct TypingDecoder: Sendable {
     struct Parameters: Equatable, Sendable {
         // Tuned on the benchmark's dev sentences (experiment folder 2026-11-20-hex-typing-logs),
         // keeping wrong corrections of correctly typed words no higher than today's engine.
@@ -373,10 +442,18 @@ nonisolated struct TypingDecoder {
         var mergeReach = 3.0
         var maxEdits = 1
         var beam = 48
+        /// Widened beam used only for strip-only near-misses when `beam` yields no candidate for
+        /// an unknown multi-slip token (e.g. `tversikn` -> `version`).
+        var nearMissBeam = 96
+        /// How many of the model's words, the nearest to the taps first, the language model
+        /// weighs for a word (the search finds more than it hands on).
+        var candidates = 5
         /// Nats the best reading must beat what you typed by to replace it on space.
         var autoMargin = 2.0
         /// The same when what you typed is itself a word.
         var validMargin = 7.0
+        /// Only an attested English pair plus ambiguous substitution taps can use this.
+        var contextualValidMargin = 5.5
         /// Language-model cost of a word the model lacks that the dictionary, your learned
         /// words or the shorthand list accept, and of one nothing accepts.
         var unknownValidCost = 15.0
@@ -393,6 +470,12 @@ nonisolated struct TypingDecoder {
         /// The margin when the best reading only adds or moves accents on what you typed
         /// ("esta" -> "está"); ñ for n isn't one ("ano", "año").
         var accentMargin = 2.0
+        /// Extra nats required to rewrite a lowercase typed token into a strongly capitalised
+        /// proper noun (`en.names` share >= 90), unless the word is in `userWords`.
+        var properNounPenalty = 3.5
+        /// Nats above `literalCost` within which single-word candidates for an unknown token are
+        /// still surfaced in `Decision.nearMisses` for the suggestion strip (never auto-replaced).
+        var nearMissSlack = 8.0
 
         /// The settings tuned for a language's model on the benchmark's dev sentences: English
         /// leans more on the word before (Google Books' English pairs are richer).
@@ -476,6 +559,11 @@ nonisolated struct TypingDecoder {
         /// missed-space fallback that costs more than the flat cost of a word nothing knows.
         var readings: [Reading]
         var literalCost: Double
+        /// Populated only while opt-in typing logs are recording (`recordsNeuralDiagnostic`).
+        var neuralDiagnostic: NeuralDiagnostic? = nil
+        /// Single-word near-misses for an unknown token (`cost >= literalCost`, within
+        /// `nearMissSlack`), surfaced only as tappable strip suggestions (never auto-replaced).
+        var nearMisses: [Reading] = []
     }
 
     /// Model words and two-word readings never offered (`OffensiveWords`): still scored as
@@ -521,6 +609,11 @@ nonisolated struct TypingDecoder {
     var userWords = UserWords()
     /// Words never offered; set by `AutocorrectEngine` for the language and Suggest swear words.
     var neverSuggest = NeverSuggest()
+    /// Labs › Smart context autocorrect: the neural model's odds for the word being typed,
+    /// when they are ready (`TypingDecoder+NeuralLM`). Nil decides as without it.
+    var neural: TypingLMSnapshot?
+    /// When true (only while opt-in typing logs record), populates `Decision.neuralDiagnostic`.
+    var recordsNeuralDiagnostic = false
 
     /// Learn how I type's average tap offsets (in keycap widths and heights) as points, for
     /// letters with 20 taps or more, shrunk toward the centre while there are few.
@@ -539,9 +632,23 @@ nonisolated struct TypingDecoder {
         return out
     }
 
+    /// Minimum `en.names` capitalisation share (percent) counted as a strong proper noun.
+    static let strongProperNounShare = 90
+    /// Mapped `<lang>.names` table populated on `@MainActor` for lowercase tokens so rewrites
+    /// into strongly capitalised proper nouns require extra evidence without crossing actors.
+    var properNouns: HexWordList?
+
     init(model: TypingDecoderModel, parameters: Parameters? = nil) {
         self.model = model
         self.parameters = parameters ?? Parameters.tuned(for: model.language)
+    }
+
+    private func properNounCost(for word: String) -> Double {
+        guard parameters.properNounPenalty > 0, let properNouns else { return 0 }
+        let lower = word.lowercased()
+        if let codes = model.encode(lower), userWords.index(of: codes) != nil { return 0 }
+        guard let share = properNouns.value(of: lower), share >= Self.strongProperNounShare else { return 0 }
+        return parameters.properNounPenalty
     }
 
     /// `typed` is the lowercase letters the keys resolved, one per tap. Nil when the model
@@ -564,11 +671,29 @@ nonisolated struct TypingDecoder {
             index: literalIndex, letters: letters, valid: literalIsValid, isYours: literalIsYours, prev: prev
         )
         literalCost += parameters.lmWeight * literalLM
+        let isKnownWord = literalIndex != nil || literalIsValid || literalIsYours
 
-        var readings: [Reading] = []
-        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: 5, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
+        // The model's readings with the typing model's own costs first: the neural model's
+        // frame may measure from the best of them (`neuralFrame`).
+        var own: [(text: String, spatial: Double, lm: Double)] = []
+        for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: parameters.candidates, maxEdits: parameters.maxEdits, skipping: neverSuggest.words)
         where word != literalIndex && !neverSuggest.follows(word, after: prev) {
-            readings.append(Reading(text: model.word(word), cost: spatial + parameters.lmWeight * lmCost(word, after: prev)))
+            own.append((model.word(word), spatial, lmCost(word, after: prev)))
+        }
+        let frame = neuralFrame(
+            typed: typed, literalLM: literalLM, isKnownWord: isKnownWord, isYours: literalIsYours,
+            readings: neural == nil ? [] : own.map { ($0.text, $0.spatial + parameters.lmWeight * $0.lm, $0.lm) }
+        )
+        var readings: [Reading] = []
+        /// What the neural model added to each reading's cost.
+        var neuralShare: [String: Double] = [:]
+        for reading in own {
+            let lm = neuralLM(reading.lm, word: reading.text, frame: frame)
+            if lm != reading.lm { neuralShare[reading.text] = parameters.lmWeight * (lm - reading.lm) }
+            readings.append(Reading(
+                text: reading.text,
+                cost: reading.spatial + parameters.lmWeight * lm + properNounCost(for: reading.text)
+            ))
         }
         if !userWords.isEmpty {
             for (word, spatial) in search(userWords, costs, range: 0..<costs.count, limit: 3, maxEdits: parameters.maxEdits)
@@ -579,24 +704,42 @@ nonisolated struct TypingDecoder {
         if parameters.splits, letters.count >= 3 {
             readings += splitReadings(costs, taps: taps, letters: letters, keys: keys, prev: prev)
         }
-        readings.sort { $0.cost < $1.cost }
-        var seen = Set<String>()
-        readings = readings.filter {
-            $0.text.lowercased() != typed && $0.cost < literalCost && seen.insert($0.text.lowercased()).inserted
+        func ranked(_ list: [Reading]) -> [Reading] {
+            var seen = Set<String>()
+            return list.sorted { $0.cost < $1.cost }.filter {
+                $0.text.lowercased() != typed && $0.cost < literalCost && seen.insert($0.text.lowercased()).inserted
+            }
         }
-
-        var replacement: String?
-        if let best = readings.first {
-            let isKnownWord = literalIndex != nil || literalIsValid || literalIsYours
+        /// The best of `list`, when it clears what you typed by its margin.
+        func choice(_ list: [Reading], checkNeural: Bool = true) -> String? {
+            guard let best = list.first else { return nil }
             let accentOnly = Self.withoutAccents(best.text.lowercased()) == Self.withoutAccents(typed)
             var margin = isKnownWord ? parameters.validMargin : parameters.autoMargin
+            if isKnownWord, !literalIsYours {
+                margin = contextualMargin(margin, typed: typed, reading: best.text, previous: previous,
+                                          literalLM: literalLM, costs: costs, taps: taps, keys: keys)
+            }
             if accentOnly {
                 margin = min(margin, parameters.accentMargin)
-            } else if isKnownWord, readings.count >= 2, readings[1].cost - best.cost < 0.75 {
+            } else if isKnownWord, list.count >= 2, list[1].cost - best.cost < 0.75 {
                 // Two nearly tied rewrites of an already-valid word need slightly clearer evidence.
                 margin += 0.75
             }
-            if literalCost - best.cost >= margin { replacement = best.text }
+            return literalCost - best.cost >= margin && (!checkNeural || neuralAllows(best.text, accentOnly: accentOnly, frame: frame)) ? best.text : nil
+        }
+        let every = readings
+        readings = ranked(every)
+        let blendedRanked = recordsNeuralDiagnostic && neural != nil ? readings : []
+        var replacement = choice(readings)
+        if replacement == nil, !neuralShare.isEmpty {
+            // Mixing the two models never takes a correction away: one the typing model alone
+            // would make stands, unless the neural model itself objects (`neuralAllows`).
+            let alone = ranked(every.map { Reading(text: $0.text, cost: $0.cost - (neuralShare[$0.text] ?? 0)) })
+            if let text = choice(alone), let reading = alone.first {
+                replacement = text
+                readings.removeAll { $0.text.lowercased() == text.lowercased() }
+                readings.insert(reading, at: 0)
+            }
         }
         // Nothing above could read a word that is no word and no dictionary's: a missed
         // space may still explain it, with a slip in the second word or three or more
@@ -614,7 +757,53 @@ nonisolated struct TypingDecoder {
                 readings.insert(fallback, at: 0)
             }
         }
-        return Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost)
+        let diagnostic: NeuralDiagnostic?
+        if recordsNeuralDiagnostic, let neural {
+            let aloneReadings = neuralShare.isEmpty
+                ? blendedRanked
+                : ranked(every.map { Reading(text: $0.text, cost: $0.cost - (neuralShare[$0.text] ?? 0)) })
+            var bigramPick = choice(aloneReadings, checkNeural: false)
+            if bigramPick == nil, literalIndex == nil, !literalIsValid, !literalIsYours,
+               model.language != "de", parameters.splits, letters.count >= 5,
+               let fallback = missedSpaceReading(costs: costs, letters: letters, prev: prev, literalCost: literalCost) {
+                let best = aloneReadings.first
+                if best == nil || fallback.cost <= best!.cost || best!.text.lowercased() == fallback.text.lowercased() {
+                    bigramPick = fallback.text
+                }
+            }
+            diagnostic = makeNeuralDiagnostic(
+                neural: neural, frame: frame, replacement: replacement, bigramPick: bigramPick,
+                neuralApplied: !neuralShare.isEmpty
+            )
+        } else {
+            diagnostic = nil
+        }
+        var nearMisses: [Reading] = []
+        if !isKnownWord, parameters.nearMissSlack > 0 {
+            var seen = Set(readings.map { $0.text.lowercased() })
+            seen.insert(typed)
+            var pool = every
+            if readings.isEmpty,
+               !pool.contains(where: { !$0.text.contains(" ") && $0.cost <= literalCost + parameters.nearMissSlack }),
+               parameters.nearMissBeam > parameters.beam {
+                for (word, spatial) in search(model, costs, range: 0..<costs.count, limit: parameters.candidates, maxEdits: parameters.maxEdits, skipping: neverSuggest.words, beam: parameters.nearMissBeam)
+                where word != literalIndex && !neverSuggest.follows(word, after: prev) {
+                    let text = model.word(word)
+                    let lm = neuralLM(lmCost(word, after: prev), word: text, frame: frame)
+                    pool.append(Reading(text: text, cost: spatial + parameters.lmWeight * lm + properNounCost(for: text)))
+                }
+            }
+            nearMisses = Array(
+                pool.filter {
+                    !$0.text.contains(" ")
+                        && $0.cost <= literalCost + parameters.nearMissSlack
+                }
+                .sorted { $0.cost < $1.cost }
+                .filter { seen.insert($0.text.lowercased()).inserted }
+                .prefix(2)
+            )
+        }
+        return Decision(replacement: replacement, readings: Array(readings.prefix(3)), literalCost: literalCost, neuralDiagnostic: diagnostic, nearMisses: nearMisses)
     }
 
     /// The text with acute, grave, circumflex and diaeresis marks removed (é -> e, ü -> u),
@@ -681,7 +870,9 @@ nonisolated struct TypingDecoder {
     }
 
     /// Isotropic 2D Gaussian per-code tap costs (in nats above each tap's likeliest letter)
-    /// shared by `TypingDecoder` and `RetroactiveWordRepair`.
+    /// shared by `TypingDecoder` and `RetroactiveWordRepair`. `en.hxkg` stays strictly in
+    /// `SwipeDecoder`, because swipe-fitted vertical spreads (`sigmaY ~ 0.16`) inflate
+    /// cross-row tap neighbours past `maxTapCost`.
     static func tapCostMatrix(
         taps: [CGPoint],
         model: TypingDecoderModel,
@@ -724,13 +915,17 @@ nonisolated struct TypingDecoder {
     /// The best words of `words` for `costs[range]`, as (word index, spatial cost incl. edits),
     /// leaving out `skipping` (searched through, never found).
     private func search<Words: TypingDecoderWords>(
-        _ words: Words, _ costs: [[Double]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = []
+        _ words: Words, _ costs: [[Double]], range: Range<Int>, limit: Int, maxEdits: Int, skipping: Set<Int> = [],
+        beam: Int? = nil
     ) -> [(Int, Double)] {
         let n = range.count
         let maxDepth = n + maxEdits + 2
         var layers = [[State]](repeating: [], count: maxDepth + 2)
         layers[0] = [State(lo: 0, hi: Int32(words.wordCount), tap: 0, edits: 0, cost: 0)]
         var found: [Int: Double] = [:]
+        // Zero-edit (same-length substitution) readings tracked separately so one-edit
+        // insertions/deletions cannot crowd them out of the `limit` candidate slots.
+        var sameLength: [Int: Double] = [:]
         let letterChoices: [[(Int, Double)]] = range.map { i in
             costs[i].enumerated().filter { $0.offset > 0 && $0.element <= parameters.maxTapCost }
                 .sorted { $0.element < $1.element }.map { ($0.offset, $0.element) }
@@ -752,9 +947,10 @@ nonisolated struct TypingDecoder {
         let allCodes = (1..<model.characters.count).filter { $0 != apostrophe }
         for depth in 0...maxDepth {
             var layer = layers[depth]
-            if layer.count > parameters.beam {
+            let beamLimit = beam ?? parameters.beam
+            if layer.count > beamLimit {
                 layer.sort { $0.cost < $1.cost }
-                layer.removeLast(layer.count - parameters.beam)
+                layer.removeLast(layer.count - beamLimit)
             }
             var k = 0
             while k < layer.count {
@@ -764,6 +960,7 @@ nonisolated struct TypingDecoder {
                 if tap == n, words.length(lo) == depth, !skipping.contains(lo) {
                     let c = Double(s.cost)
                     if c < found[lo] ?? .infinity { found[lo] = c }
+                    if maxEdits > 0, s.edits == 0, c < sameLength[lo] ?? .infinity { sameLength[lo] = c }
                 }
                 guard depth < maxDepth else { continue }
                 func push(_ code: Int, tap nextTap: Int, edits: Int8, cost: Double) {
@@ -806,7 +1003,28 @@ nonisolated struct TypingDecoder {
                 }
             }
         }
-        return found.sorted { $0.value < $1.value }.prefix(limit).map { ($0.key, $0.value) }
+        // Nearest first. Between equally near words a dictionary's own order used to decide
+        // which made the cut, and that order changes from launch to launch: now a set one
+        // that favours no spelling (`tieOrder`).
+        func rank(_ entries: [Int: Double]) -> [(Int, Double)] {
+            entries.sorted { $0.value == $1.value ? Self.tieOrder($0.key) < Self.tieOrder($1.key) : $0.value < $1.value }
+                .prefix(limit).map { ($0.key, $0.value) }
+        }
+        var top = rank(found)
+        if maxEdits > 0, !sameLength.isEmpty {
+            var seen = Set(top.map(\.0))
+            for (word, cost) in rank(sameLength) where seen.insert(word).inserted {
+                top.append((word, found[word] ?? cost))
+            }
+        }
+        return top
+    }
+
+    /// A set order for the words the taps fit equally well, the same at every launch and
+    /// scattered over the list: the list's own order would always keep the word nearer the
+    /// start of the alphabet ("toma" over "tomo").
+    private static func tieOrder(_ index: Int) -> UInt32 {
+        UInt32(truncatingIfNeeded: index) &* 2_654_435_761
     }
 
     /// Two words where the taps had no space, or one meant for space ("seehow", "seenhow").
@@ -1015,7 +1233,8 @@ nonisolated struct TypingDecoder {
                 }
             }
             guard !ends.isEmpty else { continue }
-            for (key, path) in states[start] {
+            // In a set order, so equally likely paths settle the same way at every launch.
+            for (key, path) in states[start].sorted(by: { ($0.key.last, $0.key.count) < ($1.key.last, $1.key.count) }) {
                 for (end, word) in ends {
                     if neverSuggest.follows(word, after: key.last >= 0 ? key.last : prev) { continue }
                     var words = path.words
@@ -1064,24 +1283,40 @@ extension TypingDecoder {
             index: literalIndex, letters: letters, valid: literalIsValid, isYours: literalIsYours, prev: prev
         )
         literalCost += parameters.lmWeight * literalLM
+        let isKnownWord = literalIndex != nil || literalIsValid || literalIsYours
 
         var readingLM = Double.infinity
+        var frame: NeuralFrame?
         if let index = model.index(ofCodes: codes), !neverSuggest.words.contains(index) {
-            readingLM = lmCost(index, after: prev)
+            // As `decide` reads it: mixed with the neural model's odds where that favours the
+            // reading, never above the typing model's own cost.
+            let own = lmCost(index, after: prev)
+            frame = neuralFrame(
+                typed: typed, literalLM: literalLM, isKnownWord: isKnownWord, isYours: literalIsYours,
+                readings: [(reading.lowercased(), own, own)]
+            )
+            readingLM = min(own, neuralLM(own, word: reading.lowercased(), frame: frame))
         }
         if userWords.index(of: codes) != nil { readingLM = min(readingLM, parameters.userWordCost) }
         guard readingLM.isFinite else { return false }
         var margin = (literalIndex != nil || literalIsValid || literalIsYours) ? parameters.validMargin : parameters.autoMargin
-        if margin > parameters.accentMargin, Self.withoutAccents(reading.lowercased()) == Self.withoutAccents(typed) {
+        if (literalIndex != nil || literalIsValid), !literalIsYours {
+            margin = contextualMargin(margin, typed: typed, reading: reading, previous: previous,
+                                      literalLM: literalLM, costs: costs, taps: taps, keys: keys)
+        }
+        let accentOnly = Self.withoutAccents(reading.lowercased()) == Self.withoutAccents(typed)
+        if margin > parameters.accentMargin, accentOnly {
             margin = parameters.accentMargin
         }
+        guard neuralAllows(reading.lowercased(), accentOnly: accentOnly, frame: frame) else { return false }
+        let namePenalty = properNounCost(for: reading)
         // Usually one alignment the search would also try already clears it: no search then.
-        if let bound = alignedCost(codes, costs), literalCost - (bound + parameters.lmWeight * readingLM) >= margin {
+        if let bound = alignedCost(codes, costs), literalCost - (bound + parameters.lmWeight * readingLM + namePenalty) >= margin {
             return true
         }
         guard let spatial = search(OneWord(codes: codes), costs, range: 0..<costs.count, limit: 1, maxEdits: parameters.maxEdits).first?.1
         else { return false }
-        return literalCost - (spatial + parameters.lmWeight * readingLM) >= margin
+        return literalCost - (spatial + parameters.lmWeight * readingLM + namePenalty) >= margin
     }
 
     /// The cost of `codes` read letter for letter from the taps, or with one letter you didn't

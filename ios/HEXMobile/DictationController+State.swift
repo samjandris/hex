@@ -111,7 +111,6 @@ extension DictationController {
     @MainActor
     struct ActiveCaptureSession {
         let generation: UInt64
-        let transcriber: any LocalTranscribing
         let capture: any ActiveAudioCapture
         let startedAt: TimeInterval
         let keyboardJobID: String?
@@ -180,5 +179,20 @@ extension DictationController {
             if case .failed(let message, _) = self { return message }
             return nil
         }
+    }
+}
+
+/// The App Group switches `DictationController.defaultTranscriber` picks the engine by, beside
+/// the dictation language: Settings › Dictation › Model: Multilingual and Labs › 14-language
+/// speech model.
+nonisolated struct EngineSettings: Equatable, Sendable {
+    var multilingual: Bool
+    var cohereNano: Bool
+
+    static func current(defaults: UserDefaults? = KeyboardBridge.sharedDefaults) -> EngineSettings {
+        EngineSettings(
+            multilingual: MultilingualParakeetSettings(defaults: defaults).isEnabled,
+            cohereNano: CohereNanoSettings(defaults: defaults).isEnabled
+        )
     }
 }

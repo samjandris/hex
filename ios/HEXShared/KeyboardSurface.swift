@@ -150,11 +150,9 @@ private struct KeyboardKeyButtonStyle: ButtonStyle {
 private enum TopBarMetrics {
     static let height: CGFloat = 40
     static let hitWidth: CGFloat = 44
-    /// The surface's side inset, owned by the end controls so taps reach the edges.
+    static let hexMarkTopHitOutset: CGFloat = 4
     static let sideInset: CGFloat = 10
-    /// The Hex mark's label before its side inset.
     static let hexMarkWidth: CGFloat = 22
-    /// How far the mark's tap area reaches into the status group's slot.
     static let hexMarkOverlap = hitWidth - sideInset - hexMarkWidth
 }
 
@@ -521,6 +519,7 @@ struct KeyboardSurfaceView: View {
 
     private static let wellHeight: CGFloat = 44
     private static let controlHeight: CGFloat = 34
+    private static let dictateHeight: CGFloat = 36
     private static let wellInset: CGFloat = 5
     private static let cancelWidth: CGFloat = 34
     private static let doneWidth: CGFloat = 66
@@ -607,13 +606,13 @@ struct KeyboardSurfaceView: View {
                     model.dictateWhereUnavailable()
                 }
             } label: {
-                HexMarkView(
-                    size: 16,
-                    color: isStageActive && p.isDark ? HexTheme.warmPearl : p.textBase
-                )
-                .frame(width: TopBarMetrics.hexMarkWidth, height: 26, alignment: .leading)
-                .padding(.leading, TopBarMetrics.sideInset)
-                .topBarHitTarget(alignment: .leading)
+                HexMarkView(size: 18, color: isStageActive && p.isDark ? HexTheme.warmPearl : p.textBase)
+                    .frame(width: TopBarMetrics.hexMarkWidth, height: 26, alignment: .leading)
+                    .padding(.leading, TopBarMetrics.sideInset)
+                    .frame(minWidth: TopBarMetrics.hitWidth, minHeight: TopBarMetrics.height, alignment: .leading)
+                    .padding(.top, TopBarMetrics.hexMarkTopHitOutset)
+                    .contentShape(Rectangle())
+                    .padding(.top, -TopBarMetrics.hexMarkTopHitOutset)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(hexMarkLabel)
@@ -1158,14 +1157,11 @@ struct KeyboardSurfaceView: View {
 
     // MARK: - Unified 44 pt Recessed Stage Well (all controls permanently mounted)
 
-    private var idleTriggerSpec: (icon: String, title: String, width: CGFloat) {
+    private var idleTriggerSpec: (icon: String, title: String, width: CGFloat, isDictate: Bool) {
         switch model.route {
-        case .setUp:
-            return ("arrow.up.forward.app.fill", String(localized: "Set up Hex"), 112)
-        case .needsModel:
-            return ("mic.fill", String(localized: "Set up"), 88)
-        case .warm, .inKeyboard, .opensHex:
-            return ("mic.fill", String(localized: "Dictate"), 94)
+        case .setUp: ("arrow.up.forward.app.fill", String(localized: "Set up Hex"), 112, false)
+        case .needsModel: ("mic.fill", String(localized: "Set up"), 88, false)
+        case .warm, .inKeyboard, .opensHex: ("mic.fill", String(localized: "Dictate"), 104, true)
         }
     }
 
@@ -1210,7 +1206,7 @@ struct KeyboardSurfaceView: View {
                 .allowsHitTesting(false)
             }
 
-            // Recording peer controls (`✕`, starting spinner, and `Done`), always mounted so enter/exit springs stay continuous.
+            // Recording peer controls (`✕` and `Done`), always mounted so enter/exit springs stay continuous.
             HStack(spacing: 8) {
                 Button {
                     model.onKeyFeedback?()
@@ -1236,42 +1232,27 @@ struct KeyboardSurfaceView: View {
 
                 Spacer(minLength: 0)
 
-                ZStack(alignment: .trailing) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(p.textMuted)
+                Button {
+                    model.onKeyFeedback?()
+                    model.onStopTap?()
+                } label: {
+                    Text("Done")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(p.textBase)
                         .frame(width: Self.doneWidth, height: Self.controlHeight)
-                        .background(p.controlSubtleFill, in: Capsule())
-                        .accessibilityLabel("Starting microphone")
-                        .hexControlReveal(
-                            showStarting,
-                            reduceMotion: reduceMotion,
-                            scale: 0.90,
-                            blur: 2.5,
-                            anchor: .trailing
-                        )
-
-                    Button {
-                        model.onKeyFeedback?()
-                        model.onStopTap?()
-                    } label: {
-                        Text("Done")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(p.textBase)
-                            .frame(width: Self.doneWidth, height: Self.controlHeight)
-                            .background(p.controlProminentFill, in: Capsule())
-                            .frame(minHeight: Self.wellHeight, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .hexControlReveal(
-                        showRecordingControls,
-                        reduceMotion: reduceMotion,
-                        scale: 0.90,
-                        blur: 2.5,
-                        anchor: .trailing
-                    )
+                        .background(p.controlProminentFill, in: Capsule())
+                        .frame(minHeight: Self.wellHeight, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityValue(showStarting ? Text("Starting microphone") : Text(verbatim: ""))
+                .hexControlReveal(
+                    showCancelControl,
+                    reduceMotion: reduceMotion,
+                    scale: 0.90,
+                    blur: 2.5,
+                    anchor: .trailing
+                )
             }
             .padding(.horizontal, Self.wellInset)
 
@@ -1285,13 +1266,13 @@ struct KeyboardSurfaceView: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 6) {
                         Image(systemName: spec.icon)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: spec.isDictate ? 15 : 13, weight: .medium))
                             .foregroundStyle(p.textMuted)
                         Text(spec.title)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: spec.isDictate ? 15.5 : 15, weight: spec.isDictate ? .semibold : .medium))
                             .foregroundStyle(p.textBase)
                     }
-                    .frame(width: spec.width, height: Self.controlHeight)
+                    .frame(width: spec.width, height: spec.isDictate ? Self.dictateHeight : Self.controlHeight)
                     .background(p.idleTriggerFill, in: Capsule())
                 }
                 .padding(.horizontal, Self.wellInset)

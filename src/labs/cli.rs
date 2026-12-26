@@ -137,7 +137,7 @@ fn live_typing_note() -> Option<&'static str> {
 
 /// The feature `name` names, if this OS has it and `reaches` admits it.
 /// Features that left Labs: `hex labs` still knows their names.
-const GRADUATED: [(&str, &str); 35] = [
+const GRADUATED: [(&str, &str); 46] = [
     (
         "meetings",
         "meetings graduated: turn on Meetings in the Meetings pane, or hex settings set meetings.enabled true",
@@ -278,6 +278,50 @@ const GRADUATED: [(&str, &str); 35] = [
         "meeting-import",
         "meeting-import graduated: Import audio… is always available in Meetings on macOS now",
     ),
+    (
+        "failure-notices",
+        "failure-notices graduated: Failure notices are always on now, and a failed dictation says why beside the HUD",
+    ),
+    (
+        "confirm-long-cancels",
+        "confirm-long-cancels graduated: once a dictation has recorded for 5 seconds, cancelling takes two presses",
+    ),
+    (
+        "meeting-indicator-display",
+        "meeting-indicator-display graduated: a meeting capsule can be thrown to any display on macOS and Windows",
+    ),
+    (
+        "calendar-select-all",
+        "calendar-select-all graduated: Select all and Deselect all are in the Calendars menu in Meetings › Settings on macOS",
+    ),
+    (
+        "paste-last-picker",
+        "paste-last-picker graduated: on macOS, tap Paste Last for the newest dictation or annotation, or hold it to pick another",
+    ),
+    (
+        "sidebar-search",
+        "sidebar-search moved into new-settings-window: turn on New settings window, or hex labs on new-settings-window",
+    ),
+    (
+        "settings-rows",
+        "settings-rows is called new-settings-window now: hex labs on new-settings-window",
+    ),
+    (
+        "screenshots",
+        "screenshots moved into capture: turn on Capture, or hex labs on capture",
+    ),
+    (
+        "screen-recording",
+        "screen-recording moved into capture: turn on Capture, or hex labs on capture",
+    ),
+    (
+        "screenshot-auto-close",
+        "screenshot-auto-close moved into capture: turn on Capture and toggle screenshots.auto_close, or hex labs on capture",
+    ),
+    (
+        "unified-capture",
+        "unified-capture moved into capture: turn on Capture, or hex labs on capture",
+    ),
 ];
 
 pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> Result<Feature> {
@@ -298,12 +342,13 @@ pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> R
 }
 
 fn list(settings: &AppSettings) -> String {
-    let width = Feature::available()
+    let cards = || Feature::available();
+    let width = cards()
         .map(|feature| feature.name().len())
         .max()
         .unwrap_or_default();
     let mut out = String::new();
-    for feature in Feature::available() {
+    for feature in cards() {
         let on = feature.on(settings)
             || (feature == Feature::VoiceFilter
                 && crate::audio::hex_microphone::driver_bundle_installed());

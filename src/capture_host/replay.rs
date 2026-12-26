@@ -92,7 +92,14 @@ pub(super) struct Controller {
     #[cfg(target_os = "macos")]
     narrating: Option<NarratingReplay>,
     #[cfg(target_os = "macos")]
-    last_exclusions: Option<(super::OwnWindowIds, bool)>,
+    last_exclusions: Option<Exclusions>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Exclusions {
+    window_ids: Vec<u32>,
+    exclude_own_chrome: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -127,6 +134,8 @@ struct NarrationCollector {
     press_at: CaptureInstant,
     wav_path: PathBuf,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    drained: Arc<std::sync::atomic::AtomicUsize>,
     thread: JoinHandle<super::Timeline>,
 }
 
@@ -139,6 +148,10 @@ impl NarrationCollector {
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        #[cfg(test)]
+        let drained = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let drained_count = Arc::clone(&drained);
         let path = wav_path.clone();
         let thread = thread::Builder::new()
             .name("capture-replay-audio".into())
@@ -146,7 +159,11 @@ impl NarrationCollector {
                 let mut timeline = super::Timeline::new(press_at, path);
                 while !stop_flag.load(Ordering::Acquire) {
                     match chunks.recv_timeout(Duration::from_millis(50)) {
-                        Ok(chunk) => apply_audio_chunk(&mut timeline, chunk),
+                        Ok(chunk) => {
+                            apply_audio_chunk(&mut timeline, chunk);
+                            #[cfg(test)]
+                            drained_count.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -160,6 +177,8 @@ impl NarrationCollector {
             press_at,
             wav_path,
             stop,
+            #[cfg(test)]
+            drained,
             thread,
         })
     }
@@ -262,11 +281,8 @@ impl Controller {
                 && !crate::app_settings::scrawl_app_running();
             match (self.worker.is_some(), want) {
                 (false, false) => {}
-                (false, true) => match start_worker() {
-                    Ok(handle) => {
-                        let snap = current_exclusions();
-                        self.last_exclusions = Some(snap);
-                        self.worker = Some(handle);
+                (false, true) => match self.start_worker_now() {
+                    Ok(()) => {
                         tracing::info!("Annotate last 15 seconds buffer enabled");
                     }
                     Err(error) => {
@@ -280,15 +296,12 @@ impl Controller {
                 }
                 (true, true) => {
                     let snap = current_exclusions();
-                    if self.last_exclusions != Some(snap) {
-                        self.last_exclusions = Some(snap);
-                        if let Some(worker) = &self.worker {
-                            let window_ids = snap.0.excluded();
-                            let _ = worker.commands.try_send(WorkerCmd::UpdateExclusions {
-                                window_ids,
-                                exclude_own_chrome: !snap.1,
-                            });
-                        }
+                    if let Some(worker) = &self.worker {
+                        let _ = send_exclusions_update(
+                            &worker.commands,
+                            &mut self.last_exclusions,
+                            snap,
+                        );
                     }
                 }
             }
@@ -311,6 +324,15 @@ impl Controller {
             self.cancel_narration(now, audio, outcomes);
             self.stop_worker(Some(deadline));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_worker_now(&mut self) -> Result<(), String> {
+        let snap = current_exclusions();
+        let handle = start_worker(snap.clone())?;
+        self.last_exclusions = Some(snap);
+        self.worker = Some(handle);
+        Ok(())
     }
 
     /// Stops the rolling worker. When `deadline` is `Some` (shutdown), joins
@@ -404,11 +426,10 @@ impl Controller {
             let Some(jobs) = finisher else {
                 return Err(ControlReply::error("busy", "Hex is stopping"));
             };
-            if self.worker.is_none() {
-                match start_worker() {
-                    Ok(handle) => self.worker = Some(handle),
-                    Err(err) => return Err(ControlReply::error("failed", err)),
-                }
+            if self.worker.is_none()
+                && let Err(err) = self.start_worker_now()
+            {
+                return Err(ControlReply::error("failed", err));
             }
             let dir_root = captures_dir
                 .map(Path::to_path_buf)
@@ -450,6 +471,7 @@ impl Controller {
                 capture: sealed,
                 audio: Some(RecordedAudio::default()),
                 look,
+                hud_finish: None,
             };
             match jobs.try_send(job) {
                 Ok(()) => {
@@ -501,14 +523,11 @@ impl Controller {
         let Ok(duration_secs) = requested_replay_duration_secs() else {
             return;
         };
-        if self.worker.is_none() {
-            match start_worker() {
-                Ok(handle) => self.worker = Some(handle),
-                Err(err) => {
-                    tracing::warn!(error = %err, "could not start replay worker for shortcut");
-                    return;
-                }
-            }
+        if self.worker.is_none()
+            && let Err(err) = self.start_worker_now()
+        {
+            tracing::warn!(error = %err, "could not start replay worker for shortcut");
+            return;
         }
         let dir_root = captures_dir
             .map(Path::to_path_buf)
@@ -613,6 +632,7 @@ impl Controller {
             capture: sealed,
             audio: Some(recorded),
             look,
+            hud_finish: None,
         };
         match jobs.try_send(job) {
             Ok(()) => {
@@ -777,10 +797,56 @@ fn check_screen_permission() -> Option<ControlReply> {
 }
 
 #[cfg(target_os = "macos")]
-fn current_exclusions() -> (super::OwnWindowIds, bool) {
+fn current_exclusions() -> Exclusions {
     let windows = *super::OWN_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let recorded = super::own_windows_recorded();
-    (windows, recorded)
+    let joined = super::own_windows_of(&windows);
+    let private = joined
+        .always_excluded
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    snapshot_exclusions(joined.excluded, &private, super::own_windows_recorded())
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_exclusions(
+    mut window_ids: Vec<u32>,
+    always_excluded: &[u32],
+    recorded: bool,
+) -> Exclusions {
+    for &id in always_excluded {
+        if id != 0 && !window_ids.contains(&id) {
+            window_ids.push(id);
+        }
+    }
+    window_ids.sort_unstable();
+    window_ids.dedup();
+    Exclusions {
+        window_ids,
+        exclude_own_chrome: !recorded,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn send_exclusions_update(
+    commands: &SyncSender<WorkerCmd>,
+    last: &mut Option<Exclusions>,
+    snap: Exclusions,
+) -> bool {
+    if last.as_ref() == Some(&snap) {
+        return false;
+    }
+    if commands
+        .try_send(WorkerCmd::UpdateExclusions {
+            window_ids: snap.window_ids.clone(),
+            exclude_own_chrome: snap.exclude_own_chrome,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    *last = Some(snap);
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -795,11 +861,11 @@ fn capture_frontmost_context() -> (Option<(i32, String, Option<String>)>, RouteC
 }
 
 #[cfg(target_os = "macos")]
-fn start_worker() -> Result<WorkerHandle, String> {
+fn start_worker(initial: Exclusions) -> Result<WorkerHandle, String> {
     let (commands_tx, commands_rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
     let thread = thread::Builder::new()
         .name("capture-replay".into())
-        .spawn(move || run_worker(commands_rx))
+        .spawn(move || run_worker(commands_rx, initial))
         .map_err(|err| format!("could not spawn capture-replay thread: {err}"))?;
     Ok(WorkerHandle {
         commands: commands_tx,
@@ -808,14 +874,13 @@ fn start_worker() -> Result<WorkerHandle, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_worker(commands: Receiver<WorkerCmd>) {
+fn run_worker(commands: Receiver<WorkerCmd>, initial: Exclusions) {
     let (sig_tx, sig_rx) = mpsc::sync_channel::<sck::StreamSignal>(16);
     let (reconfig_tx, reconfig_rx) = mpsc::sync_channel::<()>(2);
     let _display_watch = sck::DisplayReconfigWatch::register(reconfig_tx);
 
-    let (initial_windows, initial_recorded) = current_exclusions();
-    let mut window_ids: Vec<u32> = initial_windows.excluded();
-    let mut exclude_own_chrome = !initial_recorded;
+    let mut window_ids = initial.window_ids;
+    let mut exclude_own_chrome = initial.exclude_own_chrome;
 
     let mut session: Option<sck::ClipBufferSession> = None;
     let mut retry_delay = Duration::from_millis(500);
@@ -1100,7 +1165,7 @@ impl SealedReplay {
         };
 
         let engine_cfg = hex_engine_config();
-        let transcriber = ChosenTranscriber;
+        let transcriber = ChosenTranscriber::for_annotate();
         let (dir, bundle, summary) = scrawl_capture::pipeline::finalize_capture_bundle_for_config(
             &self.bundle,
             target,
@@ -1141,6 +1206,8 @@ impl SealedReplay {
             gaps,
             audio_stopped_at_ms: bundle.audio_stopped_at_ms,
             missing_transcript,
+            transcript_pending: false,
+            deferred_transcript: None,
         })
     }
 }
@@ -1603,11 +1670,21 @@ mod tests {
         let mut sink = super::super::CaptureSink::new(tx, press_at);
         let chunk_frames = 160_usize; // 10 ms @ 16 kHz
         let total_chunks = 1_500_usize;
+        let samples = vec![0.12_f32; chunk_frames];
+        let half_cap = super::super::SINK_CAPACITY / 2;
         for i in 1..=total_chunks {
             let through = press_at + crate::audio::duration_for_frames(i * chunk_frames, 16_000);
-            assert!(sink.offer(&vec![0.12_f32; chunk_frames], 16_000, through));
-            if i % 64 == 0 {
-                thread::sleep(Duration::from_millis(1));
+            assert!(sink.offer(&samples, 16_000, through));
+            if i % half_cap == 0 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while collector.drained.load(Ordering::Relaxed) < i {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "collector failed to drain chunk {i} within 5 s (drained {})",
+                        collector.drained.load(Ordering::Relaxed)
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
         }
         let release_at =
@@ -1745,5 +1822,71 @@ mod tests {
         );
         assert!(sc.reset());
         assert!(!sc.reset());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replay_exclusions_keep_private_windows_when_overlays_are_recorded() {
+        let snap = snapshot_exclusions(vec![11, 12], &[0, 13, 11, 14], true);
+        assert!(!snap.exclude_own_chrome);
+        assert_eq!(snap.window_ids, vec![11, 12, 13, 14]);
+        assert_eq!(
+            snap,
+            snapshot_exclusions(vec![14, 12, 11], &[13, 12], true),
+            "order and duplicates do not change the snapshot"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", hex_capture))]
+    #[test]
+    fn replay_exclusions_track_private_hud_windows() {
+        let hud = super::super::register_hud_window(Some(7421));
+
+        let before = current_exclusions();
+        assert!(
+            before.window_ids.contains(&7421),
+            "a private HUD window stays excluded even when overlays are recorded"
+        );
+
+        hud.set_window(Some(7422));
+        let after = current_exclusions();
+        assert!(!after.window_ids.contains(&7421));
+        assert!(after.window_ids.contains(&7422));
+        assert_ne!(
+            before, after,
+            "a changed HUD window must trigger an exclusion update"
+        );
+        drop(hud);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_replay_command_queue_keeps_exclusions_for_the_next_reconcile() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(WorkerCmd::Stop).unwrap();
+        let initial = Exclusions {
+            window_ids: vec![1],
+            exclude_own_chrome: false,
+        };
+        let next = Exclusions {
+            window_ids: vec![1, 2],
+            exclude_own_chrome: false,
+        };
+        let mut last = Some(initial.clone());
+
+        assert!(!send_exclusions_update(&tx, &mut last, next.clone()));
+        assert_eq!(
+            last,
+            Some(initial),
+            "a dropped update must stay pending for the next reconcile"
+        );
+
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Stop)));
+        assert!(send_exclusions_update(&tx, &mut last, next.clone()));
+        assert_eq!(last, Some(next.clone()));
+        assert!(
+            !send_exclusions_update(&tx, &mut last, next),
+            "unchanged exclusions are not resent"
+        );
     }
 }

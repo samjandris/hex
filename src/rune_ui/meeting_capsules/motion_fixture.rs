@@ -32,7 +32,7 @@ fn recording_motion_frames() {
         let dir = folder.join(theme);
         std::fs::create_dir_all(&dir).unwrap();
         let (mut rt, _, _) = runtime(live_recording("fixture"), false, dark, RECORDING);
-        rt.transparent = true;
+        rt.set_transparent(true);
         rt.update(|c, _| c.live.entries = call());
         landed(&mut rt);
         let mut renderer = offscreen::renderer(&gpu.device);
@@ -317,7 +317,7 @@ fn stop_hits_its_center_edges_and_corners_but_not_its_neighbors() {
 
 #[test]
 fn stop_is_one_named_action_for_keyboard_and_accessibility() {
-    use rune::accesskit::Action;
+    use rune::a11y::Action;
     for keyboard in [true, false] {
         let (mut rt, commands, _) = runtime(live_recording("keys"), false, true, RECORDING);
         assert!(!rt.accessibility_action("stop", Action::Click, None));
@@ -572,7 +572,7 @@ fn capture_end_and_publication_retarget_one_anchored_surface() {
     for (delay, reduced) in [(0, false), (90, false), (0, true), (90, true)] {
         for corner in [TopLeft, TopRight, BottomLeft, BottomRight] {
             let (mut rt, _, _) = runtime(live_recording("ready-snap"), false, true, RECORDING);
-            rt.reduced_motion = reduced;
+            rt.set_system_reduced_motion(reduced);
             rt.update(move |c, tx| {
                 c.corner = corner;
                 tx.instant();
@@ -645,7 +645,7 @@ fn notes_grow_past_the_copies_without_a_height_dip_or_a_clock_hop() {
             (1, true, true),
         ] {
             let (mut rt, _, _) = runtime(live_recording("ready-snap"), false, true, RECORDING);
-            rt.reduced_motion = reduced;
+            rt.set_system_reduced_motion(reduced);
             rt.update(move |c, tx| {
                 c.corner = corner;
                 tx.instant();

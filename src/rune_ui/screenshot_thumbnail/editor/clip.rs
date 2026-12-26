@@ -6,9 +6,16 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use super::Shot;
 use crate::app_settings::{ExportSize, RecordingQuality};
+
+mod progressive;
+pub(crate) use progressive::update_recording_words;
+#[cfg(target_os = "macos")]
+pub(crate) use progressive::{DirectRecordingPreview, open_recording_progressive};
+pub(super) use progressive::{Presented, finish_presented, shared_presented};
 
 /// Frames along the filmstrip, read when the recording opens.
 pub(super) const FRAMES: usize = 12;
@@ -53,6 +60,16 @@ pub(crate) enum Grip {
     Playhead,
 }
 
+/// A durable movie exported from this recording, keyed by its edit state.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SavedMovie {
+    pub(super) path: PathBuf,
+    pub(super) trim: Option<[u64; 2]>,
+    pub(super) shrink: Option<Shrink>,
+}
+
+pub(super) type SavedMovies = Arc<Mutex<Vec<SavedMovie>>>;
+
 /// A recording open in the editor.
 pub(crate) struct Clip {
     pub(crate) movie: PathBuf,
@@ -63,6 +80,8 @@ pub(crate) struct Clip {
     /// while `player` loads or sits at the start.
     pub(crate) poster: Option<Shot>,
     pub(crate) words: Vec<Word>,
+    /// Live transcription replaced `words` after this clip opened.
+    pub(super) words_updated: bool,
     /// The span kept, in ms.
     pub(crate) trim: [u64; 2],
     /// What a drag on the filmstrip holds.
@@ -74,14 +93,39 @@ pub(crate) struct Clip {
     pub(crate) playing: bool,
     /// The animation seconds the playhead last moved while playing.
     ticked: Option<f64>,
-    /// The movie itself, which plays over the frame once Play is pressed
-    /// (`live`). Headless runs have none and step the filmstrip instead.
+    /// The movie itself (`live`), which plays over the frame from the first
+    /// play or scrub (`moved`). Headless runs have none and step the
+    /// filmstrip instead.
     pub(crate) player: Option<rune::Player>,
     pub(crate) live: bool,
+    /// Played or scrubbed since it opened. Until then the frame is `poster`,
+    /// which is sharper than the still a paused player shows of its start.
+    pub(crate) moved: bool,
     /// The movie's size on disk, and its picture's in pixels (zero when
     /// unknown), for the export's estimate.
     pub(crate) bytes: u64,
     pub(crate) pixels: [u32; 2],
+    /// Nominal movie rate until the player reports its frame duration.
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    pub(super) probe_fps: Option<u32>,
+    /// Keep temporary media alive until after the player drops.
+    pub(super) guard: Option<std::sync::Arc<dyn Send + Sync>>,
+    /// A card has neither a probe nor private sources until the filmstrip arrives.
+    #[cfg(target_os = "macos")]
+    pub(super) sources: Option<Arc<crate::screenshots::recording::Sources>>,
+    #[cfg(target_os = "macos")]
+    pub(super) visual: Option<Arc<super::recording::visual::Source>>,
+    /// Keep the mounted private preview alive until its player is released.
+    #[cfg(target_os = "macos")]
+    pub(super) proxy: Option<Arc<super::recording::visual::Proxy>>,
+    #[cfg(target_os = "macos")]
+    pub(super) audio_tracks: Option<u32>,
+    /// Closing, replacing and scrubbing all pause through Clip. The editor
+    /// owns the output; keeping a clip alive must not extend its lifetime.
+    #[cfg(target_os = "macos")]
+    pub(super) preview: std::sync::Weak<super::recording::audio::RecordingAudio>,
+    /// Durable exports already written for this open recording.
+    pub(super) saved_movies: SavedMovies,
 }
 
 impl Clip {
@@ -97,6 +141,7 @@ impl Clip {
             frames,
             poster: None,
             words,
+            words_updated: false,
             trim: [0, duration_ms],
             holding: None,
             shown: 0,
@@ -105,9 +150,35 @@ impl Clip {
             ticked: None,
             player: None,
             live: false,
+            moved: false,
             bytes: 0,
             pixels: [0, 0],
+            #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+            probe_fps: None,
+            guard: None,
+            #[cfg(target_os = "macos")]
+            sources: None,
+            #[cfg(target_os = "macos")]
+            visual: None,
+            #[cfg(target_os = "macos")]
+            proxy: None,
+            #[cfg(target_os = "macos")]
+            audio_tracks: None,
+            #[cfg(target_os = "macos")]
+            preview: std::sync::Weak::new(),
+            saved_movies: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Hold the source even while the decoder is probing it. On failure
+    /// there is no clip to inherit the lease, so it drops here.
+    pub(super) fn decode_with_guard(
+        guard: Option<std::sync::Arc<dyn Send + Sync>>,
+        decode: impl FnOnce() -> anyhow::Result<Self>,
+    ) -> anyhow::Result<Self> {
+        let mut clip = decode()?;
+        clip.guard = guard;
+        Ok(clip)
     }
 
     /// The frame above the filmstrip. Prefers the full-resolution `poster`
@@ -120,6 +191,81 @@ impl Clip {
             return Some(poster);
         }
         self.frames.get(self.shown).map(|(_, shot)| shot)
+    }
+
+    /// The movie to draw over the frame: none until it has played or been
+    /// scrubbed, so a recording opens on its sharp `poster`.
+    pub(crate) fn movie(&self) -> Option<&rune::Player> {
+        self.player.as_ref().filter(|_| self.live && self.moved)
+    }
+
+    /// Takes `loaded`'s frames, read from the movie since this opened from
+    /// its card, keeping the player, the playhead, and the size the picture
+    /// is shown at: the card knew the area recorded, which the movie doesn't
+    /// say, so a small Retina recording stays the size it was on screen.
+    pub(crate) fn upgrade(&mut self, mut loaded: Clip) {
+        let points = self
+            .poster
+            .as_ref()
+            .map(|poster| poster.size[0] as f32 / poster.scale.max(1.0));
+        // A movie no larger than the strip's frames has no poster of its own:
+        // its first frame is already every pixel.
+        let mut poster = loaded.poster.take().or_else(|| {
+            loaded.frames.first().map(|(_, first)| Shot {
+                image: first.image.clone(),
+                rgba: first.rgba.clone(),
+                size: first.size,
+                scale: first.scale,
+            })
+        });
+        if let (Some(poster), Some(points)) = (&mut poster, points)
+            && points >= 1.0
+        {
+            poster.scale = poster.size[0] as f32 / points;
+        }
+        loaded.poster = poster;
+        loaded.player = self.player.take();
+        loaded.guard = self.guard.take().or(loaded.guard);
+        #[cfg(target_os = "macos")]
+        {
+            loaded.preview = std::mem::take(&mut self.preview);
+            loaded.sources = loaded.sources.or_else(|| self.sources.take());
+        }
+        loaded.saved_movies = self.saved_movies.clone();
+        if self.words_updated || (loaded.words.is_empty() && !self.words.is_empty()) {
+            loaded.words = std::mem::take(&mut self.words);
+        }
+        loaded.words_updated |= self.words_updated;
+        loaded.live = self.live;
+        loaded.moved = self.moved;
+        loaded.playing = self.playing;
+        loaded.at_ms = self.at_ms.min(loaded.duration_ms);
+        if self.movie == loaded.movie && loaded.duration_ms > 0 {
+            #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+            {
+                loaded.probe_fps = loaded.probe_fps.or(self.probe_fps);
+            }
+            loaded.holding = self.holding;
+            if self.trimmed() {
+                // Legacy handles keep 500 ms, but a v15 selection may already
+                // be shorter. An untouched out point follows the real duration.
+                let [start, end] = self.trim;
+                let min = end
+                    .saturating_sub(start)
+                    .clamp(1, MIN_SPAN_MS)
+                    .min(loaded.duration_ms);
+                let start = start.min(loaded.duration_ms - min);
+                let end = if end == self.duration_ms {
+                    loaded.duration_ms
+                } else {
+                    end.clamp(start + min, loaded.duration_ms)
+                };
+                loaded.trim = [start, end];
+                loaded.at_ms = loaded.at_ms.clamp(start, end);
+            }
+        }
+        loaded.shown = loaded.frame_at(loaded.at_ms);
+        *self = loaded;
     }
 
     /// About how many bytes the span kept takes exported at `size`,
@@ -147,6 +293,13 @@ impl Clip {
     /// Whether the span kept is less than the whole recording.
     pub(crate) fn trimmed(&self) -> bool {
         self.trim != [0, self.duration_ms]
+    }
+
+    /// Replaces the words said over the movie (live transcription updates).
+    #[allow(dead_code)]
+    pub(crate) fn set_words(&mut self, words: Vec<Word>) {
+        self.words = words;
+        self.words_updated = true;
     }
 
     /// The words said inside the span kept, joined.
@@ -188,6 +341,7 @@ impl Clip {
         }
         self.playing = true;
         self.ticked = None;
+        self.moved = true;
         if let Some(player) = &self.player {
             player.seek(self.at_ms as f64 / 1000.0);
             player.play();
@@ -197,6 +351,10 @@ impl Clip {
 
     pub(crate) fn pause(&mut self) {
         self.playing = false;
+        #[cfg(target_os = "macos")]
+        if let Some(preview) = self.preview.upgrade() {
+            preview.pause();
+        }
         if let Some(player) = &self.player {
             player.pause();
         }
@@ -240,6 +398,7 @@ impl Clip {
     /// scrubbing stays at full native resolution.
     pub(crate) fn scrub(&mut self, ms: u64) {
         self.pause();
+        self.moved = true;
         self.at_ms = ms.clamp(self.trim[0], self.trim[1]);
         self.shown = self.frame_at(self.at_ms);
         if let Some(player) = &self.player {
@@ -321,23 +480,49 @@ pub(crate) fn size_label(bytes: u64) -> String {
 /// `frames`, all one size, laid out as one, two side by side, or two by
 /// two, as RGBA; none without a frame.
 pub(super) fn sheet(frames: &[&Shot]) -> Option<(u32, u32, Vec<u8>)> {
-    let first = frames.first()?;
-    let [w, h] = first.size;
+    let pixels: Vec<_> = frames
+        .iter()
+        .map(|frame| (frame.size, frame.rgba.as_slice()))
+        .collect();
+    sheet_pixels(&pixels)
+}
+
+pub(super) fn sheet_pixels(frames: &[([u32; 2], &[u8])]) -> Option<(u32, u32, Vec<u8>)> {
+    let [w, h] = frames.first()?.0;
+    if w == 0 || h == 0 {
+        return None;
+    }
     let columns = if frames.len() == 1 { 1 } else { 2 };
-    let rows = frames.len().div_ceil(columns) as u32;
-    let (sw, sh) = (w * columns as u32, h * rows);
-    let mut out = vec![0; (sw * sh * 4) as usize];
-    for (i, frame) in frames.iter().enumerate() {
-        if frame.size != [w, h] || frame.rgba.len() < (w * h * 4) as usize {
+    let rows = u32::try_from(frames.len().div_ceil(columns)).ok()?;
+    let sw = w.checked_mul(columns as u32)?;
+    let sh = h.checked_mul(rows)?;
+    let (sw_usize, sh_usize) = (sw as usize, sh as usize);
+    let len = sw_usize.checked_mul(sh_usize)?.checked_mul(4)?;
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let frame_bytes = (h as usize).checked_mul(row_bytes)?;
+    if !frames
+        .iter()
+        .any(|(size, rgba)| *size == [w, h] && rgba.len() >= frame_bytes)
+    {
+        return None;
+    }
+    let mut out = vec![0; len];
+    let mut wrote = 0;
+    for (i, (size, rgba)) in frames.iter().enumerate() {
+        if *size != [w, h] || rgba.len() < frame_bytes {
             continue;
         }
-        let (cx, cy) = ((i % columns) as u32 * w, (i / columns) as u32 * h);
-        for y in 0..h {
-            let from = (y * w * 4) as usize;
-            let to = (((cy + y) * sw + cx) * 4) as usize;
-            out[to..to + (w * 4) as usize]
-                .copy_from_slice(&frame.rgba[from..from + (w * 4) as usize]);
+        let cx = (i % columns) * (w as usize);
+        let cy = (i / columns) * (h as usize);
+        for y in 0..h as usize {
+            let from = y * row_bytes;
+            let to = ((cy + y) * sw_usize + cx) * 4;
+            out[to..to + row_bytes].copy_from_slice(&rgba[from..from + row_bytes]);
         }
+        wrote += 1;
+    }
+    if wrote == 0 {
+        return None;
     }
     Some((sw, sh, out))
 }
@@ -371,11 +556,45 @@ pub(crate) fn recorded(bundle: &std::path::Path) -> anyhow::Result<(PathBuf, Vec
     Ok((movie, words))
 }
 
-/// Reads the recording `movie`, with the `words` said over it: its length
-/// and filmstrip. `recorded` above only resolves the package, without starting a helper.
+/// Reads the recording `movie` with `cache` for its decoded filmstrip and poster
+/// images, or a local throwaway cache when `None`.
+/// `recorded` above only resolves the package, without starting a helper.
 /// Takes a second or so; off the main thread.
 #[cfg(target_os = "macos")]
-pub(super) fn load(movie: PathBuf, words: Vec<Word>) -> anyhow::Result<Clip> {
+pub(super) fn load_with_cache(
+    movie: PathBuf,
+    words: Vec<Word>,
+    cache: Option<&rune::ImageCache>,
+) -> anyhow::Result<Clip> {
+    use crate::history::captures::RecordingIdentity;
+    // Acquire the independent reader lease before the slower filmstrip decode.
+    let (identity, sources) =
+        if crate::labs::capture() && crate::app_settings::screen_recording_on() {
+            (
+                RecordingIdentity::read(&movie),
+                crate::screenshots::recording::lookup(&movie),
+            )
+        } else {
+            (None, None)
+        };
+    let mut clip = load_media_with_cache(movie, words, cache)?;
+    if let (Some(identity), Some(sources)) = (identity, sources)
+        && RecordingIdentity::read(&clip.movie) == Some(identity)
+    {
+        clip.visual = super::recording::visual::Source::open(&clip, identity, sources.clone());
+        clip.sources = Some(sources);
+    }
+    Ok(clip)
+}
+
+/// Decode a private preview's filmstrip and poster with `cache`, or a local
+/// throwaway cache when `None`.
+#[cfg(target_os = "macos")]
+pub(super) fn load_media_with_cache(
+    movie: PathBuf,
+    words: Vec<Word>,
+    cache: Option<&rune::ImageCache>,
+) -> anyhow::Result<Clip> {
     use scrawl_capture::helper::{self, FrameTimes};
     let probe = helper::probe(&movie)?;
     let duration_ms = probe.duration_ms.max(1);
@@ -394,15 +613,21 @@ pub(super) fn load(movie: PathBuf, words: Vec<Word>) -> anyhow::Result<Clip> {
     let poster_edge = probe.width.max(probe.height).min(POSTER_PX);
     let decode_shot =
         |frame: scrawl_capture::model::RgbaFrame, scale: f32| -> anyhow::Result<Shot> {
-            let rgba = std::sync::Arc::new(frame.rgba);
-            let image = rune::ImageCache::new(std::sync::Arc::new(|| {})).rgba(
-                frame.width,
-                frame.height,
-                (*rgba).clone(),
-            );
+            let rgba = frame.rgba;
+            let image = match cache {
+                Some(cache) => cache.rgba(frame.width, frame.height, (*rgba).clone()),
+                None => rune::ImageCache::new(std::sync::Arc::new(|| {})).rgba(
+                    frame.width,
+                    frame.height,
+                    (*rgba).clone(),
+                ),
+            };
             image
                 .wait()
                 .map_err(|_| anyhow::anyhow!("could not decode a frame"))?;
+            // Start GPU upload now so filmstrip frames and the poster never
+            // cold-flash by being deferred past their first draw.
+            image.warm();
             Ok(Shot {
                 image,
                 rgba,
@@ -438,6 +663,9 @@ pub(super) fn load(movie: PathBuf, words: Vec<Word>) -> anyhow::Result<Clip> {
             decode_shot(frame, scale).ok()
         });
     let mut clip = Clip::new(movie, duration_ms, frames, words);
+    clip.probe_fps =
+        (probe.fps.is_finite() && probe.fps > 0.0).then(|| probe.fps.round().max(1.0) as u32);
+    clip.audio_tracks = Some(probe.audio_tracks);
     clip.poster = poster;
     clip.bytes = bytes;
     clip.pixels = [probe.width, probe.height];
@@ -445,7 +673,11 @@ pub(super) fn load(movie: PathBuf, words: Vec<Word>) -> anyhow::Result<Clip> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn load(_: PathBuf, _: Vec<Word>) -> anyhow::Result<Clip> {
+pub(super) fn load_with_cache(
+    _: PathBuf,
+    _: Vec<Word>,
+    _: Option<&rune::ImageCache>,
+) -> anyhow::Result<Clip> {
     anyhow::bail!("recordings open on macOS only")
 }
 
@@ -502,7 +734,7 @@ fn annotation_packages_open_in_the_editor_with_hexs_own_decoder() {
         fs::write(&video, movie).unwrap();
         let (file, words) = recorded(dir).unwrap();
         assert_eq!(words[0].t0, 280, "on the movie's clock");
-        let clip = load(file, words).unwrap();
+        let clip = load_with_cache(file, words, None).unwrap();
         assert!(!clip.frames.is_empty());
         assert!(clip.picture().is_some());
         assert_eq!(clip.words[1].text, "this");
@@ -564,4 +796,53 @@ fn partial_path(out: &std::path::Path) -> std::path::PathBuf {
         .file_name()
         .map_or_else(|| "export".into(), |name| name.to_string_lossy());
     out.with_file_name(format!(".partial-{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str) -> Word {
+        Word {
+            t0: 0,
+            t1: 100,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn upgrading_keeps_live_words_that_arrived_before_a_nonempty_snapshot() {
+        let mut live = Clip::new(
+            "recording.mp4".into(),
+            1_000,
+            Vec::new(),
+            vec![word("older")],
+        );
+        live.set_words(vec![word("newer")]);
+        let loaded = Clip::new(
+            "recording.mp4".into(),
+            1_000,
+            Vec::new(),
+            vec![word("older")],
+        );
+        live.upgrade(loaded);
+        assert_eq!(live.words, vec![word("newer")]);
+        assert!(live.words_updated);
+    }
+
+    #[test]
+    fn a_contact_sheet_without_a_matching_pixel_frame_is_none() {
+        assert!(sheet_pixels(&[]).is_none());
+        assert!(sheet_pixels(&[([0, 10], &[])]).is_none());
+        assert!(sheet_pixels(&[([10, 10], &[])]).is_none());
+        assert!(sheet_pixels(&[([u32::MAX, u32::MAX], &[])]).is_none());
+        let pixels = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let (w, h, out) = sheet_pixels(&[([2, 2], &pixels)]).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(out, pixels);
+        let (w, h, out) = sheet_pixels(&[([2, 2], &pixels), ([2, 2], &pixels)]).unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(out.len(), 32);
+        assert!(sheet_pixels(&[([2, 2], &pixels[..8])]).is_none());
+    }
 }

@@ -1,7 +1,7 @@
 //! Links that open the window on a page: `hex://labs`,
 //! `hex://labs/<feature>` (`hex labs link <feature>` prints it), and
 //! `hex://settings/<pane>` (`hex-test://` in a test build). A Labs link
-//! opens the store, on Turned on with `?tab=on`, on a chip with
+//! opens the store, on Enabled with `?tab=on`, on a chip with
 //! `?category=<id>`, searching with `?search=<words>`, and on a lab's group
 //! chip when it names one; it never turns a lab on.
 
@@ -73,7 +73,7 @@ impl LabsLink {
 }
 
 /// The main panes a `hex://settings/<pane>` link names.
-const PANES: [(&str, Pane); 6] = [
+const PANES: &[(&str, Pane)] = &[
     ("general", Pane::General),
     ("output", Pane::Output),
     // Only while Labs › Modes editor shows it; otherwise `open` logs and
@@ -81,6 +81,12 @@ const PANES: [(&str, Pane); 6] = [
     ("modes", Pane::Modes),
     ("history", Pane::History),
     ("meetings", Pane::Meetings),
+    #[cfg(hex_capture)]
+    ("annotate", Pane::Annotate),
+    #[cfg(hex_capture)]
+    ("capture", Pane::Capture),
+    #[cfg(all(target_os = "macos", hex_capture))]
+    ("screenshots", Pane::Capture),
     ("voice-filter", Pane::VoiceFilter),
 ];
 
@@ -249,6 +255,31 @@ mod tests {
         for feature in Feature::ALL {
             let link = labs_link("hex", feature);
             assert_eq!(read(&link), Some(Ok(lab(feature.name()))), "{link}");
+        }
+    }
+
+    #[cfg(hex_capture)]
+    #[test]
+    fn capture_settings_links_open_capture_and_annotate_panes() {
+        use crate::rune_ui::accessibility_tests::runtime;
+
+        // Annotate is its own pane and opens while the Capture lab is off.
+        let mut rt = runtime("mac-labs");
+        assert!(!rt.state.settings.labs.capture);
+        rt.update(|ui, tx| open(ui, Target::Settings("annotate".into()), tx));
+        assert_eq!(rt.state.pane, Pane::Annotate, "annotate");
+
+        // Capture and the old screenshots name need the Capture lab on.
+        for name in [
+            "capture",
+            #[cfg(target_os = "macos")]
+            "screenshots",
+        ] {
+            let mut rt = runtime("mac-labs");
+            rt.state.settings.labs.capture = true;
+            rt.invalidate();
+            rt.update(|ui, tx| open(ui, Target::Settings(name.into()), tx));
+            assert_eq!(rt.state.pane, Pane::Capture, "{name}");
         }
     }
 

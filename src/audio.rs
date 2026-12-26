@@ -3,14 +3,17 @@
 //! devices changed.
 
 pub(crate) mod airpods_stereo;
+mod backup;
 #[cfg(target_os = "macos")]
 pub(crate) mod browser_media;
 mod call_input;
+pub(crate) mod capture_marker;
 #[cfg(target_os = "windows")]
 mod default_endpoint;
 mod devices;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) mod direct_capture;
+mod downmix;
 pub(crate) mod effect_holds;
 mod fixture;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
@@ -37,6 +40,9 @@ mod routes;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod silent_stream;
 mod stream;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod stream_clock;
 pub(crate) mod system_idle;
 mod transport;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
@@ -48,6 +54,8 @@ mod wasapi_capture;
 
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+pub(crate) use backup::take_stand_in as take_backup_stand_in;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use devices::input_device_names;
 pub use devices::{InputDevices, input_devices};
@@ -67,10 +75,12 @@ pub use recovering::{RecoveringAudioInput, RecoveringAudioInputEvent};
 #[cfg(target_os = "macos")]
 pub use routes::notify_audio_service_restarted;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+pub(crate) use routes::notify_input_listing_changed;
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use routes::notify_input_route_changed;
 pub use routes::{
-    audio_service_restart_generation, input_route_generation, output_route_generation,
-    set_avoid_bluetooth_microphone,
+    audio_service_restart_generation, input_listing_generation, input_route_generation,
+    output_route_generation, set_avoid_bluetooth_microphone,
 };
 
 #[cfg(target_os = "windows")]

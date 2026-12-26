@@ -13,7 +13,7 @@ impl Feature {
         matches!(self.audience(), Audience::Everyone)
             && !matches!(
                 self,
-                Self::Screenshots
+                Self::Capture
                     | Self::AnnotateReplay
                     | Self::AnnotatePointerScreen
                     | Self::CopyCaptureZip
@@ -23,8 +23,8 @@ impl Feature {
                     | Self::AnnotateLastSession
                     | Self::AnnotateRepeatSend
                     | Self::AnnotateArrowSuggestions
-                    | Self::ScreenshotAutoClose
-                    | Self::UnifiedCapture
+                    | Self::ScreenshotCopyCloses
+                    | Self::RecordingShiftInk
             )
     }
 
@@ -38,7 +38,7 @@ impl Feature {
                 "Use a special key alone as a shortcut: Insert, Home, End, Page Up, or Page Down on Windows, and Menu, Pause, or Scroll Lock on Linux"
             }
             Self::HoldThroughKeys => {
-                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation; let go to finish"
+                "If a shortcut is made only of Option, Command, Shift, Control, or Globe, with no letter or number key, pressing another key or clicking after the first second no longer ends the dictation. Let go to finish."
             }
             Self::StopAnyCallRecording => {
                 "Also stop an offered or by-hand call recording 30 s after its call app leaves the microphone, even with Stop when the call ends off; on macOS a calendar reminder's recording stops the same way"
@@ -76,8 +76,9 @@ fn catalog_json() -> String {
             })
         })
         .collect();
-    let mut json = serde_json::to_string_pretty(&serde_json::json!({ "labs": labs }))
-        .expect("the catalog serializes");
+    let mut value = serde_json::json!({ "labs": labs });
+    crate::app_settings::sort_keys(&mut value);
+    let mut json = serde_json::to_string_pretty(&value).expect("the catalog serializes");
     json.push('\n');
     json
 }
@@ -130,7 +131,8 @@ mod tests {
             Feature::VoiceFilter,
             Feature::VoiceRemote,
             Feature::MeetingRadar,
-            Feature::Screenshots,
+            Feature::Translate,
+            Feature::Capture,
             Feature::AnnotateReplay,
             Feature::AnnotatePointerScreen,
             Feature::CopyCaptureZip,
@@ -140,8 +142,8 @@ mod tests {
             Feature::AnnotateLastSession,
             Feature::AnnotateRepeatSend,
             Feature::AnnotateArrowSuggestions,
-            Feature::ScreenshotAutoClose,
-            Feature::UnifiedCapture,
+            Feature::ScreenshotCopyCloses,
+            Feature::RecordingShiftInk,
         ] {
             assert!(!feature.on_the_web(), "{}", feature.name());
         }

@@ -127,11 +127,10 @@ nonisolated struct GreeklishSettings {
 /// (Greek in Latin letters, while that one is on), Word replacements, learned fixes, custom vocabulary,
 /// deterministic spoken symbols, counts, and Numbers as digits, Clean up what I say
 /// (`SpokenCleanupRules` for Spanish/German/Norwegian everywhere, and `CleanupTaggerV3` via
-/// `cleanupOverride` in the host app), `refine` (Clean up with Apple Intelligence, only in the app),
+/// `cleanupOverride` in the host app or the opt-in keyboard), `refine` (Clean up with Apple Intelligence, only in the app),
 /// translation, the style (`TranscriptFormatter`, with Format lists' `SpokenLists` and Spoken
 /// punctuation's `SpokenPunctuation` inside it), the spellings again, Lowercase, then French spacing
-/// (`FrenchSpacing`, in every style but Verbatim). Every step run in `HEXKeyboard` is deterministic
-/// string processing with no cleanup model in memory.
+/// (`FrenchSpacing`, in every style but Verbatim).
 nonisolated struct DictationPipeline: Sendable {
     var style: DictationStyle
     /// The dictation language (BCP 47).
@@ -161,6 +160,9 @@ nonisolated struct DictationPipeline: Sendable {
     var endsWithPeriod = true
     /// Translate what I say's translator; nil is Apple's. Tests stand in for it.
     var translationEngine: TranslationEngine?
+    /// The iPhone's region locale (`Locale.current`), whose currency decides whether
+    /// engine-written pound amounts ("£30") become words ("30 pounds").
+    var locale: Locale = .current
 
     /// Snapshot of processing preferences captured once when a dictation starts, shared by
     /// `DictationController` and `KeyboardLocalDictation` so neither path re-reads defaults mid-flight.
@@ -174,6 +176,7 @@ nonisolated struct DictationPipeline: Sendable {
         var spokenPunctuation = false
         var numbersAsDigits = false
         var cleanupTagger = true
+        var keyboardCleanup = false
         var hinglish = false
         var greeklish = false
         var endsWithPeriod = true
@@ -207,6 +210,7 @@ nonisolated struct DictationPipeline: Sendable {
                 spokenPunctuation: punctuation.isEnabled,
                 numbersAsDigits: numbers.isEnabled,
                 cleanupTagger: cleanupTagger.isEnabled,
+                keyboardCleanup: cleanupTagger.inKeyboard,
                 hinglish: hinglish.isEnabled,
                 greeklish: greeklish.isEnabled,
                 endsWithPeriod: period.isEnabled
@@ -228,7 +232,8 @@ nonisolated struct DictationPipeline: Sendable {
         hinglish: Bool = false,
         greeklish: Bool = false,
         endsWithPeriod: Bool = true,
-        translationEngine: TranslationEngine? = nil
+        translationEngine: TranslationEngine? = nil,
+        locale: Locale = .current
     ) {
         self.style = style
         self.language = language
@@ -244,12 +249,14 @@ nonisolated struct DictationPipeline: Sendable {
         self.greeklish = greeklish
         self.endsWithPeriod = endsWithPeriod
         self.translationEngine = translationEngine
+        self.locale = locale
     }
 
     init(
         preferences: Preferences,
         language: String,
-        translationEngine: TranslationEngine? = nil
+        translationEngine: TranslationEngine? = nil,
+        locale: Locale = .current
     ) {
         self.init(
             style: preferences.style,
@@ -265,7 +272,8 @@ nonisolated struct DictationPipeline: Sendable {
             hinglish: preferences.hinglish,
             greeklish: preferences.greeklish,
             endsWithPeriod: preferences.endsWithPeriod,
-            translationEngine: translationEngine
+            translationEngine: translationEngine,
+            locale: locale
         )
     }
 
@@ -295,12 +303,9 @@ nonisolated struct DictationPipeline: Sendable {
     func run(
         _ spoken: String,
         translationSource: Locale.Language? = nil,
-        chatGPT: Bool = false,
         cleanupOverride: ((String) async -> String?)? = nil,
         refine: ((String) async -> String)? = nil
     ) async -> Stages {
-        let spoken = chatGPT && style != .verbatim && cleanupTagger
-            ? await ChatGPTDictation.clean(spoken) : spoken
         let translation = DictationTranslationSettings()
         let romanizesHindi = hinglish && HinglishSettings.isHindi(language)
         let romanizesGreek = greeklish && GreeklishSettings.isGreek(language)
@@ -333,6 +338,9 @@ nonisolated struct DictationPipeline: Sendable {
         )
         let spelled = SoundAlikeSpelling.apply(vocabulary, to: VocabularySpelling.apply(vocabulary, to: fixed), language: language)
         let protectedTerms = DictationCorrections.recognitionHints(vocabulary: vocabulary, corrections: corrections)
+            + vocabulary.filter { $0.contains("£") }
+            + corrections.map(\.meant).filter { $0.contains("£") }
+            + replacements.map(\.meant)
         let tagged: String
         if style == .verbatim || spelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             tagged = spelled
@@ -342,15 +350,26 @@ nonisolated struct DictationPipeline: Sendable {
                 language: language
             )
             let deterministic = numbersAsDigits
-                ? SpokenNumbers.digits(in: counted, language: language, protectedTerms: protectedTerms)
+                ? SpokenNumbers.digits(
+                    in: counted,
+                    language: language,
+                    protectedTerms: protectedTerms,
+                    locale: locale
+                )
                 : counted
-            // ChatGPT already cleaned what it heard.
-            if !cleanupTagger || chatGPT {
+            if !cleanupTagger {
                 tagged = deterministic
             } else if !SpeechLanguagePicker.isEnglish(language) {
                 tagged = SpokenCleanupRules.clean(deterministic, language: language)
             } else if let cleanupOverride, let overridden = await cleanupOverride(deterministic) {
-                tagged = overridden
+                tagged = numbersAsDigits
+                    ? SpokenNumbers.pounds(
+                        in: overridden,
+                        language: language,
+                        protectedTerms: protectedTerms,
+                        locale: locale
+                    )
+                    : overridden
             } else {
                 tagged = deterministic
             }

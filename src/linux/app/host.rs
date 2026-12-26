@@ -5,6 +5,17 @@
 use super::*;
 use crate::desktop::process_exit::{PendingWork, arm_deadline, set_pending_work};
 
+impl LinuxDesktopHost {
+    /// Stops listening because Hex is quitting (a restart, an update, `hex
+    /// quit`), not because the person disabled it, so Hex's GNOME custom
+    /// shortcuts stay as they are: rewriting them on every restart can leave
+    /// GNOME's shortcut daemon holding a stale key (#3207, #3681).
+    pub(super) fn stop_for_quit(&mut self) {
+        self.quitting = true;
+        self.stop();
+    }
+}
+
 /// Sends the window's Quit without waiting. A full bounded queue means the
 /// window has not taken its earlier requests yet, so the host retries next
 /// turn; a closed queue can no longer run the window, so nothing is lost.
@@ -32,6 +43,7 @@ pub(super) fn run_host(
     let mut tray_view = None;
     let mut tray_meetings = None;
     let mut tray_dictation_audio = None;
+    let mut tray_screen_recording = None;
     loop {
         let seen = host.refreshed();
         // Arm before taking the lock: a stop that waits on a busy host is
@@ -44,7 +56,7 @@ pub(super) fn run_host(
             if shutdown.load(Ordering::Acquire) && !stopping {
                 stopping = true;
                 linux_service::notify("STOPPING=1");
-                guard.stop();
+                guard.stop_for_quit();
                 guard.cancel_transcription_preparation();
             }
             guard.refresh();
@@ -99,12 +111,19 @@ pub(super) fn run_host(
         } else {
             None
         };
+        let screen_recording = if tray.is_some() {
+            crate::linux::tray::screen_recording(&snapshot.settings)
+        } else {
+            None
+        };
         if shown.as_ref() != Some(&snapshot)
             || tray_meetings != meetings
             || tray_dictation_audio != dictation_audio
+            || tray_screen_recording != screen_recording
         {
             tray_meetings = meetings;
             tray_dictation_audio = dictation_audio;
+            tray_screen_recording = screen_recording;
             if let Some(tray) = tray {
                 let view = crate::linux::tray::view(&snapshot, dictation_audio);
                 if tray_view.as_ref() != Some(&view) {
@@ -122,6 +141,28 @@ pub(super) fn run_host(
     }
     *published.shortcuts.lock().unwrap() = None;
     drop(server);
+}
+
+/// Registers the once-only Linux exit drain run by Rune's `fast_exit` hook on
+/// a normal quit or by `process_exit::finish_linux` when the window loop returns.
+pub(super) fn register_exit_drain(
+    host: HostHandle,
+    worker: JoinHandle<()>,
+    local_api: Option<crate::local_api::LocalApi>,
+    tray: Option<Arc<rune::Tray>>,
+    shutdown: &'static AtomicBool,
+) {
+    crate::desktop::process_exit::register_linux_drain(move || {
+        shutdown.store(true, Ordering::Release);
+        host.notify();
+        crate::desktop::process_exit::join_linux_meetings();
+        let _ = worker.join();
+        drop(local_api);
+        drop(tray);
+        if let Some(history) = host.history() {
+            history.flush();
+        }
+    });
 }
 
 #[cfg(test)]

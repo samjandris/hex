@@ -19,7 +19,8 @@ use crate::rune_ui::platform::MeetingRequest;
 static SELECT_ICON: Icon = Icon {
     name: "hex-select-lines",
     view: 16.0,
-    body: r#"<path d="M2.5 4.5l1.5 1.5 3-3M2.5 9.5l1.5 1.5 3-3M2.5 14.5l1.5 1.5 3-3M10 5h4M10 10h4M10 15h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    // Inside the 16 point box, at the weight of the copy and sparkle beside it.
+    body: r#"<path d="M2.5 3.5l1.25 1.25 2.5-2.5M2.5 8l1.25 1.25 2.5-2.5M2.5 12.5l1.25 1.25 2.5-2.5M9.5 3.5H14M9.5 8H14M9.5 12.5H14" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// An unchecked line, before its turn.
@@ -258,7 +259,7 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
         .key(format!("select-turn{index}"))
         .role("checkbox")
         // This row has always been named by track, an import's included.
-        .label(turn.speaker(false))
+        .label(turn.speaker(false).as_ref())
         .description(turn.text.clone())
         .checked(selected)
         .gap(8.0)
@@ -270,7 +271,7 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
         .child(box_icon)
         .child(body);
     if selected {
-        line = line.fill(p.k.c.layer_02);
+        line = line.fill(p.selection());
     }
     if turn.entries.is_empty() {
         return line;
@@ -284,7 +285,7 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
             ui.meetings.selection.toggle(&down);
         }
     })
-    .on_press_tx(move |ui: &mut Ui, _: &mut Tx| {
+    .on_press(move |ui: &mut Ui| {
         if ui.meetings.selection.pressed.take().as_ref() == Some(&release) {
             return;
         }

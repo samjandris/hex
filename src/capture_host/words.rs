@@ -2,14 +2,18 @@
 //! in-memory samples for a short capture, or `audio.wav` read in pieces for a
 //! streamed one.
 
+mod remote;
+pub(super) mod rolling;
+
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc;
+
 #[cfg(not(target_os = "macos"))]
-use std::thread;
-#[cfg(not(target_os = "macos"))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, eyre};
 use scrawl_capture::audio::RecordedAudio;
@@ -50,9 +54,47 @@ struct HeardPiece {
 }
 
 /// The transcriber `capture.transcriber` names when a capture is written.
-pub(super) struct ChosenTranscriber;
+pub(super) struct ChosenTranscriber {
+    annotate: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Default for ChosenTranscriber {
+    fn default() -> Self {
+        Self {
+            annotate: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 impl ChosenTranscriber {
+    /// Annotate transcriber with its own default cancel flag (replay path).
+    #[cfg(target_os = "macos")]
+    pub(super) fn for_annotate() -> Self {
+        Self {
+            annotate: true,
+            ..Self::default()
+        }
+    }
+
+    /// Shared default transcriber for capture events.
+    pub(super) fn arc() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Routes an Annotate capture through Annotate's remote backend when
+    /// `use_for.annotate` is enabled; other captures stay local.
+    pub(super) fn with_annotate(mut self, annotate: bool, cancel: Arc<AtomicBool>) -> Self {
+        self.annotate = annotate;
+        self.cancel = cancel;
+        self
+    }
+
+    fn use_remote(&self) -> bool {
+        self.annotate && crate::app_settings::runtime_annotate_enabled()
+    }
+
     fn hex(&self) -> HexTranscriber {
         HexTranscriber {
             engine: DICTATION_ENGINE
@@ -61,10 +103,22 @@ impl ChosenTranscriber {
                 .clone(),
         }
     }
+
+    fn outcome(
+        result: anyhow::Result<Option<TranscriptData>>,
+    ) -> anyhow::Result<Option<TranscriptData>> {
+        match result {
+            Ok(transcript) => Ok(transcript),
+            Err(error) => Ok(Some(remote::failed_transcript(error))),
+        }
+    }
 }
 
 impl Transcriber for ChosenTranscriber {
     fn transcribe(&self, audio: &RecordedAudio) -> anyhow::Result<Option<TranscriptData>> {
+        if self.use_remote() {
+            return Self::outcome(remote::transcribe_audio(audio, None, &self.cancel));
+        }
         match crate::app_settings::capture_settings().transcriber {
             crate::app_settings::CaptureTranscriber::Parakeet => self.hex().transcribe(audio),
             #[cfg(target_os = "macos")]
@@ -82,6 +136,9 @@ impl Transcriber for ChosenTranscriber {
         wav_path: &Path,
         duration_ms: u64,
     ) -> anyhow::Result<Option<TranscriptData>> {
+        if self.use_remote() {
+            return Self::outcome(remote::transcribe_wav(wav_path, None, &self.cancel));
+        }
         match crate::app_settings::capture_settings().transcriber {
             crate::app_settings::CaptureTranscriber::Parakeet => {
                 self.hex().transcribe_wav(wav_path, duration_ms)
@@ -94,6 +151,35 @@ impl Transcriber for ChosenTranscriber {
             crate::app_settings::CaptureTranscriber::Apple => {
                 self.hex().transcribe_wav(wav_path, duration_ms)
             }
+        }
+    }
+
+    fn wants_annotation_context(&self) -> bool {
+        self.use_remote() && crate::app_settings::runtime().1.effective_image_input()
+    }
+
+    fn transcribe_with_context(
+        &self,
+        audio: &RecordedAudio,
+        context: Option<&scrawl_capture::transcribe::AnnotationContext>,
+    ) -> anyhow::Result<Option<TranscriptData>> {
+        if self.use_remote() {
+            Self::outcome(remote::transcribe_audio(audio, context, &self.cancel))
+        } else {
+            self.transcribe(audio)
+        }
+    }
+
+    fn transcribe_wav_with_context(
+        &self,
+        wav_path: &Path,
+        duration_ms: u64,
+        context: Option<&scrawl_capture::transcribe::AnnotationContext>,
+    ) -> anyhow::Result<Option<TranscriptData>> {
+        if self.use_remote() {
+            Self::outcome(remote::transcribe_wav(wav_path, context, &self.cancel))
+        } else {
+            self.transcribe_wav(wav_path, duration_ms)
         }
     }
 }
@@ -214,7 +300,37 @@ fn heard_words(
     samples: Vec<f32>,
     transcribe: impl FnOnce(Vec<f32>) -> Result<HeardPiece>,
 ) -> Result<HeardPiece> {
-    if crate::transcription::speech_detector::holds_no_speech(&samples) {
+    heard_words_with(samples, true, transcribe)
+}
+
+/// Remote transcription never loads Silero VAD: it skips pieces whose every
+/// 20 ms frame is below -60 dBFS.
+fn heard_words_remote(
+    samples: Vec<f32>,
+    transcribe: impl FnOnce(Vec<f32>) -> Result<HeardPiece>,
+) -> Result<HeardPiece> {
+    heard_words_with(samples, false, transcribe)
+}
+
+fn heard_words_with(
+    samples: Vec<f32>,
+    speech_detector: bool,
+    transcribe: impl FnOnce(Vec<f32>) -> Result<HeardPiece>,
+) -> Result<HeardPiece> {
+    let silent = if speech_detector {
+        crate::transcription::speech_detector::holds_no_speech(&samples)
+    } else {
+        const SILENCE_POWER: f64 = 1e-6;
+        samples.chunks(320).all(|frame| {
+            frame
+                .iter()
+                .map(|sample| f64::from(*sample).powi(2))
+                .sum::<f64>()
+                / (frame.len() as f64)
+                < SILENCE_POWER
+        })
+    };
+    if silent {
         let audio_ms = samples.len() as u64 * 1_000 / u64::from(SAMPLE_RATE);
         tracing::info!(audio_ms, "skipped capture audio with no speech");
         return Ok(HeardPiece::default());
@@ -226,7 +342,9 @@ fn heard_words(
 /// capture's clock by the audio before it and joining their text with one
 /// space. A piece with text but no word times is spread over that piece's own
 /// audio, never the whole capture, and `true` says an estimate was made.
+#[derive(Default)]
 struct TranscribedPieces {
+    total_frames: usize,
     text: String,
     words: Vec<TimedWord>,
     duration_ms: u64,
@@ -238,36 +356,38 @@ fn transcribe_pieces(
     pieces: &mut Pieces,
     mut transcribe: impl FnMut(Vec<f32>) -> Result<HeardPiece>,
 ) -> Result<TranscribedPieces> {
-    let mut texts = Vec::new();
-    let mut words = Vec::new();
-    let mut total_frames = 0_usize;
-    let mut estimated = false;
-    let mut actual_model = None;
+    let mut joined = TranscribedPieces::default();
     loop {
         let piece = match pieces.next() {
             Ok(Some(piece)) => piece,
             Ok(None) => break,
             Err(error) => return Err(eyre!("could not read the capture's audio: {error:?}")),
         };
-        let piece_frames = piece.len();
-        // One running frame total, so a piece's truncated milliseconds never
-        // accumulate into drift.
-        let offset_ms = (total_frames as i64) * 1_000 / i64::from(SAMPLE_RATE);
-        let heard = transcribe(piece)?;
-        if actual_model.is_none() {
-            actual_model = heard.model;
+        let frames = piece.len();
+        joined.append(frames, transcribe(piece)?);
+    }
+    Ok(joined)
+}
+
+impl TranscribedPieces {
+    /// Both batch and rolling pieces use the same non-overlapping join.
+    /// Repeated words are real audio, not speculative overlaps to deduplicate.
+    fn append(&mut self, frames: usize, heard: HeardPiece) {
+        let offset_ms = (self.total_frames as i64) * 1_000 / i64::from(SAMPLE_RATE);
+        let next_ms = ((self.total_frames + frames) as i64) * 1_000 / i64::from(SAMPLE_RATE);
+        if self.actual_model.is_none() {
+            self.actual_model = heard.model;
         }
-        estimated |= heard.estimated;
+        self.estimated |= heard.estimated;
         let text = heard.text.trim();
         if !text.is_empty() {
-            texts.push(text.to_string());
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(text);
         }
         if heard.words.is_empty() && !text.is_empty() {
-            // A model that gives no word times (GigaAM v3) still said this
-            // piece: its text goes over the piece's own audio, so a long
-            // capture's words stay where they were said.
-            let next_ms = ((total_frames + piece_frames) as i64) * 1_000 / i64::from(SAMPLE_RATE);
-            words.extend(
+            self.words.extend(
                 scrawl_capture::transcribe::spread_words(text, 0, (next_ms - offset_ms) as u64)
                     .1
                     .into_iter()
@@ -277,25 +397,27 @@ fn transcribe_pieces(
                         text: word.text,
                     }),
             );
-            estimated = true;
+            self.estimated = true;
         }
-        for word in heard.words {
-            words.push(TimedWord {
+        self.words
+            .extend(heard.words.into_iter().map(|word| TimedWord {
                 start_ms: word.start_ms + offset_ms,
                 end_ms: word.end_ms + offset_ms,
                 text: word.text,
-            });
-        }
-        total_frames += piece_frames;
+            }));
+        self.total_frames += frames;
+        self.duration_ms = next_ms as u64;
     }
-    let duration_ms = (total_frames as u64) * 1_000 / u64::from(SAMPLE_RATE);
-    Ok(TranscribedPieces {
-        text: texts.join(" "),
-        words,
-        duration_ms,
-        estimated,
-        actual_model,
-    })
+
+    fn into_transcript(self, model: TranscriptionModelId) -> TranscriptData {
+        transcript(
+            self.text,
+            self.words,
+            self.duration_ms,
+            self.estimated,
+            self.actual_model.unwrap_or(model),
+        )
+    }
 }
 
 /// Whether `error` is Apple Speech reporting that a non-silent audio window
@@ -382,14 +504,7 @@ fn transcribe_words(
 
 #[cfg(not(target_os = "macos"))]
 fn wait_for_dictation_idle() -> Result<()> {
-    let started = Instant::now();
-    while crate::transcription::engine::dictation_busy()
-        && !crate::desktop::process_exit::quitting()
-        && started.elapsed() < WORD_DICTATION_WAIT
-    {
-        thread::sleep(Duration::from_millis(50));
-    }
-    if crate::desktop::process_exit::quitting() {
+    if !crate::transcription::engine::wait_for_dictation_transcription(WORD_DICTATION_WAIT) {
         return Err(eyre!("Hex is quitting"));
     }
     Ok(())
@@ -416,7 +531,7 @@ fn transcribe_words(
             .map_err(|error| format!("{error:#}"))?;
         let text = result.text.clone();
         let _ = send.send((model_id, result));
-        Ok(text)
+        Ok(text.into())
     });
     engine
         .upgrade()

@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use rune::{
     Align, Drag, El, Phase, ScrollSpec, Side, TextEdit, Tx, Waker, col, edit_access, el, row, text,
 };
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Switch, TextArea, TextInput};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextArea, TextInput};
 
 use super::controls::{
     ButtonKind, DESCRIPTION, Highlight, METRICS, Paint, button, card, note, page, section,
-    section_with, setting_row,
+    section_with, setting_row, switch,
 };
-use super::lists::{LIST_COLUMN_PL, list_row, remove_button, source_list};
+use super::lists::{list_row, remove_button, source_list};
 use super::models::{self, Target};
 use super::{Menu, Ui};
 use crate::app_settings::{AppSettings, DictationMode};
@@ -32,10 +32,13 @@ use crate::dictation::text_replacements::TextReplacement;
 use crate::personal_commands::{HostState, StatusSnapshot, StatusTransformation};
 use transformations::transformations;
 
+mod fixtures;
 mod neutral_voice;
 mod prompt_rewrite;
 mod short_rewrite;
 mod transformations;
+
+pub(super) use fixtures::{fixture, fixture_call_catalog, fixture_catalog};
 
 const LIST_WIDTH: f32 = 240.0;
 const FIELD_WIDTH: f32 = 280.0;
@@ -99,8 +102,10 @@ impl Editor {
             (&mut self.prompt, old.prompt, next.prompt),
             (&mut self.deadline, old.deadline, next.deadline),
         ] {
-            if (!keep_drafts || field.text == before.text) && field.text != after.text {
-                *field = after;
+            // Saves trim, so a trailing space just typed isn't a change; a
+            // real one keeps the field's focus.
+            if (!keep_drafts || field.text == before.text) && field.text.trim() != after.text {
+                field.replace_text(after.text.clone());
             }
         }
         let values = |rows: &[(TextEdit, TextEdit)]| {
@@ -503,6 +508,14 @@ fn add_mode(ui: &mut Ui) {
     }
 }
 
+pub(super) fn cancel_delete(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
+    let armed = ui.modes.delete_armed.take().is_some();
+    if armed {
+        tx.focus("delete-mode", tx.focus_visible());
+    }
+    armed
+}
+
 fn delete_mode(ui: &mut Ui) {
     let Selection::Custom(index) = ui.modes.selected else {
         return;
@@ -530,6 +543,19 @@ fn add_replacement(ui: &mut Ui) {
     {
         phrase.focused = true;
     }
+}
+
+/// Add correction: a new focused row at the end of a list that can run far
+/// below the button, so the detail page scrolls down to it.
+fn add_correction(ui: &mut Ui, tx: &mut Tx) {
+    add_replacement(ui);
+    if let Some(last) = ui.modes.editor.replacements.len().checked_sub(1) {
+        tx.scroll_into_view_in("mode-detail-scroll", correction_key(last));
+    }
+}
+
+fn correction_key(index: usize) -> String {
+    format!("correction{index}")
 }
 
 fn remove_replacement(ui: &mut Ui, index: usize) {
@@ -775,8 +801,8 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
         .label(tr("Add mode"))
         .on_press(add_mode)
         .build(p.k)
-        .key("add-mode");
-    let c = &p.k.c;
+        .key("add-mode")
+        .help(tr("Add mode"));
     let mut list = col().key("modes-list");
     list = list.child(mode_row(
         p,
@@ -812,25 +838,8 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
             Selection::Custom(index),
         ));
     }
-    let list = col()
-        .key("modes-column")
-        .w(LIST_WIDTH)
-        .h_full()
-        .pl(LIST_COLUMN_PL)
-        .pr(8.0)
-        .child(super::scroll_body(p.k, "modes-scroll", source_list(list)));
-    let body = row()
-        .key("modes-body")
-        .grow(1.0)
-        .shrink()
-        .child(list)
-        .child(
-            el().key("modes-rule")
-                .w(p.hair)
-                .h_full()
-                .fill(c.border_weak),
-        )
-        .child(detail(ui, p, layer));
+    let list = super::scroll_body(p.k, "modes-scroll", source_list(list));
+    let body = super::lists::split(p, "modes-body", LIST_WIDTH, list, detail(ui, p, layer));
     (vec![add], body)
 }
 
@@ -853,7 +862,7 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let Some(current) = mode(&ui.settings, selection) else {
         return el();
     };
-    let mut content = page("mode-detail-content");
+    let mut content = page(p, "mode-detail-content");
     content = content.child(basics(ui, p, selection, current, layer));
     content = content.child(corrections(ui, p));
     content = content.child(processing(ui, p, selection, current, layer));
@@ -868,7 +877,9 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                     "cancel-delete-mode",
                     tr("Cancel"),
                     ButtonKind::Secondary,
-                    |ui: &mut Ui, _| ui.modes.delete_armed = None,
+                    |ui: &mut Ui, tx| {
+                        cancel_delete(ui, tx);
+                    },
                 ))
                 .child(button(
                     p,
@@ -883,7 +894,10 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                 "delete-mode",
                 tr("Delete mode"),
                 ButtonKind::Secondary,
-                |ui: &mut Ui, _| delete_mode(ui),
+                |ui: &mut Ui, tx| {
+                    delete_mode(ui);
+                    tx.focus("cancel-delete-mode", tx.focus_visible());
+                },
             )
         };
         content = content.child(row().key("delete-row").justify_end().child(action));
@@ -955,7 +969,7 @@ fn basics(
             Some(if ui.modes.focused_app_known {
                 tr("Switch when an app is frontmost")
             } else {
-                tr("Wayland doesn't report the frontmost app; these apply under X11")
+                tr("Wayland doesn't report the frontmost app. These apply under X11.")
             }),
             chips,
         ),
@@ -1083,7 +1097,7 @@ pub(super) fn application_picker(
                 .on_press(move |ui: &mut Ui| add_application(ui, name.clone()))
                 .child(match ui.modes.icon(&application.path) {
                     Some(icon) => application_icon("icon", &icon, ICON_SIZE),
-                    None => monogram(p, &application.name),
+                    None => monogram(p, &application.name, ICON_SIZE),
                 })
                 .child(
                     col()
@@ -1179,21 +1193,21 @@ fn choose_file_button(p: Paint) -> El {
 }
 
 pub(super) fn application_icon(key: impl Into<String>, icon: &rune::Pixels, size: f32) -> El {
-    el().key(key)
+    el().key(key.into())
         .size(size, size)
         .pixels_fit(icon, rune::SurfaceFit::Fit)
 }
 
 /// An app's initial on a tinted square, while its icon loads or when it has
 /// none.
-pub(super) fn monogram(p: Paint, name: &str) -> El {
+pub(super) fn monogram(p: Paint, name: &str, size: f32) -> El {
     let letter = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .map_or("?".into(), |c| c.to_uppercase().to_string());
     row()
         .key("monogram")
-        .size(24.0, 24.0)
+        .size(size, size)
         .center()
         .radius(p.k.radius.sm)
         .fill(p.k.c.layer_03)
@@ -1210,7 +1224,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .label(tr("Add correction"))
-        .on_press(add_replacement)
+        .on_press(add_correction)
         .build(p.k)
         .key("add-correction");
     let mut rows = Vec::new();
@@ -1224,9 +1238,9 @@ fn corrections(ui: &Ui, p: Paint) -> El {
     for (index, (phrase, output)) in ui.modes.editor.replacements.iter().enumerate() {
         rows.push(
             row()
-                .key(format!("correction{index}"))
+                .key(correction_key(index))
                 .px(METRICS.row_px)
-                .py(6.0)
+                .min_h(METRICS.row_h)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -1241,7 +1255,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
                         .grow(1.0)
                         .shrink(),
                 )
-                .child(text("→").key("arrow").font(p.k.ty.ui).color(p.faint()))
+                .child(text("→").key("arrow").font(p.k.ty.ui).color(p.muted()))
                 .child(
                     TextInput::new(output)
                         .placeholder(tr("Replacement (e.g. OpenCode)"))
@@ -1261,7 +1275,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
                 )),
         );
     }
-    section_with(p, "corrections", tr("Corrections"), add.mr(-4.0), rows)
+    section_with(p, "corrections", tr("Corrections"), add, rows)
 }
 
 fn processing(
@@ -1276,7 +1290,7 @@ fn processing(
             p,
             "processing-enabled",
             None,
-            tr("OpenCode transformation"),
+            tr("Rewrite with OpenCode"),
         );
         let mut rows = vec![row];
         rows.extend(neutral_voice::row(ui, p));
@@ -1285,7 +1299,7 @@ fn processing(
     }
     let enabled = current.post_processing.enabled;
     let can_toggle = enabled || ui.models.available();
-    let toggle = Switch::new(enabled)
+    let toggle = switch(enabled)
         .disabled(!can_toggle)
         .on_toggle(|ui: &mut Ui| {
             let Some(current) = mode(&ui.settings, ui.modes.selected) else {
@@ -1296,14 +1310,16 @@ fn processing(
         })
         .build(p.k)
         .key("processing-toggle")
-        .label(tr("OpenCode transformation"));
-    let reason = (!can_toggle)
-        .then(|| models::unavailable_reason(ui, OpenCodeFeature::Transformation))
-        .flatten();
+        .label(tr("Rewrite with OpenCode"));
+    let reason = if can_toggle {
+        Some(tr("Sends the transcript to your OpenCode model"))
+    } else {
+        models::unavailable_reason(ui, OpenCodeFeature::Transformation)
+    };
     let mut rows = vec![setting_row(
         p,
         "processing-enabled",
-        tr("OpenCode transformation"),
+        tr("Rewrite with OpenCode"),
         reason,
         toggle,
     )];
@@ -1332,7 +1348,7 @@ fn processing(
                 .key("instructions")
                 .px(METRICS.row_px)
                 .py(8.0)
-                .gap(6.0)
+                .gap(METRICS.label_gap)
                 .child(
                     text(tr("Instructions"))
                         .key("title")
@@ -1340,18 +1356,11 @@ fn processing(
                         .color(p.text()),
                 )
                 .child(
-                    text(tr(
-                        "System instructions for rewriting dictation in this mode",
-                    ))
-                    .key("description")
-                    .font(DESCRIPTION)
-                    .color(p.muted()),
-                )
-                .child(
                     TextArea::new(&ui.modes.editor.prompt)
                         .placeholder(tr("Describe how OpenCode should rewrite your dictation…"))
                         .rows(4)
                         .width(None)
+                        .return_inserts_newline(true)
                         .on_edit(|ui: &mut Ui| &mut ui.modes.editor.prompt)
                         .build(p.k)
                         .key("prompt"),
@@ -1362,138 +1371,6 @@ fn processing(
         rows.push(notice);
     }
     section(p, "processing", tr("Processing"), rows)
-}
-
-// ---------------------------------------------------------------------------
-// Fixture
-
-/// Representative modes: a chat mode with corrections, rewriting, and
-/// transformations, and an empty one.
-pub(super) fn fixture(ui: &mut Ui) {
-    let mut chat = ui.settings.dictation_processing.default_mode.clone();
-    chat.name = "Chat".into();
-    chat.applications = vec!["Firefox".into(), "Slack".into()];
-    chat.replacements = vec![
-        TextReplacement {
-            matched_phrase: "open code".into(),
-            output: "OpenCode".into(),
-        },
-        TextReplacement {
-            matched_phrase: "hex app".into(),
-            output: "Hex".into(),
-        },
-    ];
-    chat.transformations = vec!["smart-punctuation".into()];
-    chat.post_processing.enabled = true;
-    chat.post_processing.model = Some("anthropic/claude-sonnet-4-5".into());
-    chat.post_processing.variant = Some("high".into());
-    let mut code = ui.settings.dictation_processing.default_mode.clone();
-    code.name = "Terminal".into();
-    code.applications = vec!["WezTerm".into()];
-    ui.settings.dictation_processing.modes = vec![chat, code];
-    ui.modes.status.transformations = vec![
-        StatusTransformation {
-            id: "smart-punctuation".into(),
-            name: "Smart punctuation".into(),
-            description: Some("Curly quotes, dashes, and ellipses".into()),
-        },
-        StatusTransformation {
-            id: "normalize-links".into(),
-            name: "Normalize links".into(),
-            description: None,
-        },
-    ];
-    fixture_catalog(ui);
-    ui.modes.select_in(&ui.settings, Selection::Custom(0));
-}
-
-/// The fixture's installed applications and their stand-in icons.
-pub(super) fn fixture_catalog(ui: &mut Ui) {
-    let app = |name: &str, path: &str| InstalledApplication {
-        name: name.into(),
-        bundle_id: None,
-        path: PathBuf::from(path),
-    };
-    ui.modes.applications = Applications::Loaded(vec![
-        app("Firefox", "/usr/share/applications/firefox.desktop"),
-        app("Slack", "/usr/share/applications/slack.desktop"),
-        app("Visual Studio Code", "/usr/share/applications/code.desktop"),
-        app(
-            "WezTerm",
-            "/usr/share/applications/org.wezfurlong.wezterm.desktop",
-        ),
-        app("Zed", "/usr/share/applications/dev.zed.Zed.desktop"),
-    ]);
-    // Stand-in icons, so renders never depend on the host's installed apps.
-    // Zed has none and keeps its monogram.
-    let cache = ui
-        .modes
-        .icon_cache
-        .get_or_insert_with(|| rune::ImageCache::new(std::sync::Arc::new(|| {})));
-    let icons = [
-        ("firefox", [255, 113, 57]),
-        ("slack", [74, 21, 75]),
-        ("code", [0, 122, 204]),
-        ("org.wezfurlong.wezterm", [52, 58, 64]),
-    ]
-    .map(|(id, rgb)| {
-        let icon = cache.rgba(FIXTURE_ICON, FIXTURE_ICON, fixture_icon(rgb));
-        let _ = icon.wait();
-        (
-            PathBuf::from(format!("/usr/share/applications/{id}.desktop")),
-            icon,
-        )
-    });
-    ui.modes.icons.get_mut().extend(icons);
-}
-
-/// The catalog with the call apps the Calls fixtures name by bundle ID,
-/// each with a stand-in icon.
-pub(super) fn fixture_call_catalog(ui: &mut Ui) {
-    fixture_catalog(ui);
-    let calls = [
-        ("Slack", "com.tinyspeck.slackmacgap", [74, 21, 75]),
-        ("zoom.us", "us.zoom.xos", [11, 92, 255]),
-    ];
-    let cache = ui
-        .modes
-        .icon_cache
-        .get_or_insert_with(|| rune::ImageCache::new(std::sync::Arc::new(|| {})));
-    let icons = calls.map(|(name, _, rgb)| {
-        let icon = cache.rgba(FIXTURE_ICON, FIXTURE_ICON, fixture_icon(rgb));
-        let _ = icon.wait();
-        (PathBuf::from(format!("/Applications/{name}.app")), icon)
-    });
-    if let Applications::Loaded(applications) = &mut ui.modes.applications {
-        applications.extend(calls.map(|(name, id, _)| InstalledApplication {
-            name: name.into(),
-            bundle_id: Some(id.into()),
-            path: PathBuf::from(format!("/Applications/{name}.app")),
-        }));
-    }
-    ui.modes.icons.get_mut().extend(icons);
-}
-
-const FIXTURE_ICON: u32 = 48;
-
-/// A rounded square in `rgb` with a lighter disc, as straight-alpha RGBA.
-fn fixture_icon(rgb: [u8; 3]) -> Vec<u8> {
-    let centre = FIXTURE_ICON as f32 / 2.0;
-    let (half, corner) = (centre - 2.0, 10.0);
-    let mut pixels = Vec::with_capacity((FIXTURE_ICON * FIXTURE_ICON * 4) as usize);
-    for y in 0..FIXTURE_ICON {
-        for x in 0..FIXTURE_ICON {
-            let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
-            let (qx, qy) = (dx.abs() - half + corner, dy.abs() - half + corner);
-            let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-            let alpha = (0.5 - outside).clamp(0.0, 1.0);
-            let disc = (0.5 - (dx.hypot(dy) - 9.0)).clamp(0.0, 1.0) * 0.55;
-            let [r, g, b] =
-                rgb.map(|v| (f32::from(v) + (255.0 - f32::from(v)) * disc).round() as u8);
-            pixels.extend_from_slice(&[r, g, b, (alpha * 255.0).round() as u8]);
-        }
-    }
-    pixels
 }
 
 #[cfg(test)]
@@ -1531,6 +1408,23 @@ mod tests {
         assert_eq!(saved.post_processing.deadline_seconds, 17);
     }
 
+    /// A draft's save trims what it saves; the field keeps its focus and the
+    /// trailing space just typed.
+    #[test]
+    fn a_draft_save_keeps_the_typing_in_its_field() {
+        let mut ui = Ui::with(settings(), super::super::Service::Fixture(Vec::new()));
+        ui.modes.select_in(&ui.settings, Selection::Custom(1));
+        ui.modes.editor.name.text = "Second ".into();
+        ui.modes.editor.prompt.text = "Keep it ".into();
+        ui.modes.editor.prompt.focused = true;
+        assert!(ui.flush_drafts());
+        let saved = &ui.settings.dictation_processing.modes[1];
+        assert_eq!(saved.post_processing.prompt, "Keep it");
+        assert_eq!(ui.modes.editor.name.text, "Second ");
+        assert_eq!(ui.modes.editor.prompt.text, "Keep it ");
+        assert!(ui.modes.editor.prompt.focused);
+    }
+
     #[test]
     fn adding_a_correction_focuses_the_one_row_the_save_adopted() {
         let mut ui = Ui::with(settings(), super::super::Service::Fixture(Vec::new()));
@@ -1549,6 +1443,58 @@ mod tests {
         assert_eq!(
             ui.settings.dictation_processing.modes[1].replacements[before].matched_phrase,
             "example"
+        );
+    }
+
+    /// A long list puts the new row far below the + at the top of the
+    /// card, so adding one scrolls the page down to it (#4394).
+    #[test]
+    fn adding_a_correction_scrolls_a_long_list_to_the_new_row() {
+        let mut state = Ui::with(
+            AppSettings::default(),
+            super::super::Service::Fixture(Vec::new()),
+        );
+        let (_, apply) = super::super::scenes::SCENES
+            .iter()
+            .find(|(name, _)| *name == "modes")
+            .unwrap();
+        apply(&mut state);
+        state.settings.dictation_processing.modes[0].replacements = (0..40)
+            .map(|index| TextReplacement {
+                matched_phrase: format!("phrase {index}"),
+                output: format!("Output {index}"),
+            })
+            .collect();
+        state.modes.select_in(&state.settings, Selection::Custom(0));
+        let env = rune::Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let text =
+            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
+        let mut rt =
+            super::super::offscreen::runtime(state, super::super::view, (980.0, 760.0), env, text);
+        rt.settle_all();
+        rt.frame(0.0);
+        let rect = |rt: &rune::Runtime<Ui>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("no element {key}"))
+                .rect
+        };
+        let (x, y) = rt.find("add-correction").expect("the + shows");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.modes.editor.replacements.len(), 41);
+        let view = rect(&rt, "mode-detail-scroll");
+        let added = rect(&rt, "correction40");
+        assert!(
+            added[1] >= view[1] && added[1] + added[3] <= view[1] + view[3],
+            "the new row {added:?} sits inside the page {view:?}"
         );
     }
 
@@ -1628,5 +1574,23 @@ mod tests {
         assert!(!reorder_transformation(&mut transformations, "one", 0));
         assert!(!reorder_transformation(&mut transformations, "missing", 1));
         assert_eq!(transformations, ["one", "two"]);
+    }
+
+    #[test]
+    fn return_inserts_newline_in_mode_instructions() {
+        let mut rt = super::super::accessibility_tests::runtime("modes");
+        rt.update(|ui, _| {
+            ui.modes.editor.prompt = TextEdit::new("First paragraph");
+            ui.modes.editor.prompt.focused = true;
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.modes.editor.prompt.text, "First paragraph\n");
     }
 }

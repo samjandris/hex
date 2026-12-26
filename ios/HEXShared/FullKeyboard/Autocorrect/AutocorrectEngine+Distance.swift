@@ -36,22 +36,6 @@ extension AutocorrectEngine {
             && !isVocabularySpelling(word)
     }
 
-    /// Spatial autocorrect's decision for `token`, putting in no `isOwnCapitals` reading:
-    /// space takes the next reading that clears the margin, if any, and the strip keeps them all.
-    func decisionOfferingOwnCapitals(
-        _ decoder: TypingDecoder, taps: [CGPoint], typed token: String, previous: String?, valid: Bool, keys: TypingDecoder.Keys
-    ) -> TypingDecoder.Decision? {
-        let lower = token.lowercased()
-        var decision = decoder.decide(taps: taps, typed: lower, previous: previous, literalIsValid: valid, keys: keys)
-        guard let replacement = decision?.replacement, isOwnCapitals(replacement, typed: token),
-              let readings = decision?.readings else { return decision }
-        decision?.replacement = readings.lazy.map(\.text).first {
-            !self.isOwnCapitals($0, typed: token)
-                && decoder.replaces(with: $0, taps: taps, typed: lower, previous: previous, literalIsValid: valid, keys: keys) == true
-        }
-        return decision
-    }
-
     /// A swipe's readings, best first, putting in no `isOwnCapitals` one unless caps lock is
     /// on: the model's word of the same letters in lowercase ("in" for "IN", which takes its
     /// place in the decoder), else the first ordinary reading, goes first; the strip offers yours.
@@ -136,6 +120,12 @@ extension AutocorrectEngine {
             if !missed.isEmpty, missed.allSatisfy({ same($0, $1) }) {
                 return 0.15 + 0.05 * Double(missed.count - 1)
             }
+        }
+        // German: ä, ö and ü typed as ae, oe and ue ("koennen" -> "können"), as cheap as a
+        // missing accent, a little more for each further one, so a guess one letter off
+        // ("kennen") never outranks it.
+        if language == .german, let spelled = Self.umlautsAsDigraphs(target), spelled == source {
+            return 0.15 + 0.05 * Double(target.filter { "äöü".contains($0) }.count - 1)
         }
         let ds = s.count - t.count
         guard abs(ds) <= 1 else { return nil }

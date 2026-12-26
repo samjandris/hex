@@ -4,10 +4,12 @@
 use color_eyre::Result;
 
 use super::DictationSink;
-use crate::desktop::events::{DictationPhase, EventLog};
+use crate::desktop::events::{DictationPhase, EventLog, VoiceEvent, VoiceState, now_ms};
 use crate::dictation::indicator::DictationIndicatorEvent;
 use crate::feedback::{self, Tone};
-use crate::parakeet::{DictationJobStage, PasteKind, TranscriptionTarget, WorkerEvent};
+use crate::parakeet::{
+    DictationJobStage, DictationWorker, PasteKind, TranscriptionTarget, WorkerEvent,
+};
 
 /// Reports one finished stage of the dictation worker's work.
 pub(super) fn handle_dictation_event(
@@ -37,13 +39,17 @@ pub(super) fn handle_dictation_event(
                 | TranscriptionTarget::CopyOnlyPaste
                 | TranscriptionTarget::RawCopyOnlyPaste
                 | TranscriptionTarget::RawPaste => DictationPhase::Pasted,
-                TranscriptionTarget::Print | TranscriptionTarget::RawPrint => {
-                    DictationPhase::Printed
-                }
+                TranscriptionTarget::Print
+                | TranscriptionTarget::RawPrint
+                | TranscriptionTarget::Translate => DictationPhase::Printed,
                 TranscriptionTarget::Service => return Ok(()),
             };
             feedback::play(Tone::DictationDone);
-            events.processed_dictation(phase, text, processing)?;
+            if matches!(target, TranscriptionTarget::Translate) {
+                events.dictation(phase, "")?;
+            } else {
+                events.processed_dictation(phase, text, processing)?;
+            }
             indicator.send(DictationIndicatorEvent::JobCompleted {
                 job_id: job_id.value(),
             });
@@ -103,5 +109,39 @@ pub(super) fn handle_dictation_event(
             events.dictation(DictationPhase::Failed(error), "")?;
         }
     }
+    Ok(())
+}
+
+/// Emits the listener's voice state for the HUD and Activity.
+pub(super) fn emit_state(events: &mut EventLog, suppressed: bool, device: &str) -> Result<()> {
+    emit_voice_state(events, suppressed, false, device)
+}
+
+pub(super) fn emit_engine_state(
+    events: &mut EventLog,
+    capturing: bool,
+    worker: &DictationWorker,
+    device: &str,
+) -> Result<()> {
+    emit_voice_state(events, capturing, worker.is_busy(), device)
+}
+
+fn emit_voice_state(
+    events: &mut EventLog,
+    capturing: bool,
+    transcribing: bool,
+    device: &str,
+) -> Result<()> {
+    events.emit(&VoiceEvent::State {
+        timestamp_ms: now_ms(),
+        state: if capturing {
+            VoiceState::Dictating
+        } else if transcribing {
+            VoiceState::Transcribing
+        } else {
+            VoiceState::Listening
+        },
+        device: device.into(),
+    })?;
     Ok(())
 }

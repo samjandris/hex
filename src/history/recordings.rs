@@ -7,6 +7,8 @@
 //! leaves History (retention, the entry and text caps, Delete, Clear all)
 //! loses its file at the next save, and the recordings have their own byte
 //! cap, past which the oldest entries keep their text but lose their audio.
+//! `labs.dictation_audio_max_count` adds an optional count cap that works
+//! the same way.
 
 use std::fs;
 use std::io::{self, BufReader, BufWriter};
@@ -33,10 +35,28 @@ const RETRANSCRIBE_DEADLINE: Duration = Duration::from_secs(10 * 60);
 pub struct Recording(Vec<f32>);
 
 impl Recording {
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<f32>()
+    }
+
+    pub(super) fn wav_bytes(&self) -> u64 {
+        44 + self.0.len() as u64 * 2
+    }
+
     /// A copy of `samples` while Labs › Keep recordings is on; nothing
-    /// otherwise, so dictation audio is never kept by default.
+    /// otherwise, so dictation audio is never kept by default. macOS submits
+    /// its clip through [`Self::keep_owned`], which takes a copy it already
+    /// needed.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn keep(samples: &[f32]) -> Option<Self> {
         (crate::labs::keep_recordings() && !samples.is_empty()).then(|| Self(samples.to_vec()))
+    }
+
+    /// [`Self::keep`] for a clip the caller already copied, taking ownership
+    /// instead of copying it again.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn keep_owned(samples: Vec<f32>) -> Option<Self> {
+        (crate::labs::keep_recordings() && !samples.is_empty()).then_some(Self(samples))
     }
 
     #[cfg(test)]
@@ -97,6 +117,25 @@ pub fn saved(directory: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Writes 16 kHz mono 16-bit PCM WAV bytes for `samples` into `writer`.
+pub(crate) fn write_pcm16_wav<W: io::Write + io::Seek>(
+    writer: W,
+    samples: &[f32],
+) -> io::Result<()> {
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut wav = WavWriter::new(writer, spec).map_err(io::Error::other)?;
+    for sample in samples {
+        let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        wav.write_sample(sample).map_err(io::Error::other)?;
+    }
+    wav.finalize().map_err(io::Error::other)
+}
+
 /// Writes entry `id`'s audio atomically and owner-only; returns its size.
 pub(super) fn write(directory: &Path, id: u64, recording: &Recording) -> io::Result<u64> {
     fs::create_dir_all(directory)?;
@@ -106,18 +145,7 @@ pub(super) fn write(directory: &Path, id: u64, recording: &Recording) -> io::Res
     let written = (|| {
         let file = fs::File::create(&temporary)?;
         super::restrict_to_owner(&file)?;
-        let spec = WavSpec {
-            channels: 1,
-            sample_rate: SAMPLE_RATE,
-            bits_per_sample: 16,
-            sample_format: SampleFormat::Int,
-        };
-        let mut writer = WavWriter::new(BufWriter::new(&file), spec).map_err(io::Error::other)?;
-        for sample in &recording.0 {
-            let sample = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
-            writer.write_sample(sample).map_err(io::Error::other)?;
-        }
-        writer.finalize().map_err(io::Error::other)?;
+        write_pcm16_wav(BufWriter::new(&file), &recording.0)?;
         file.sync_all()?;
         drop(file);
         crate::durable::rename_atomic(&temporary, &target)?;
@@ -243,6 +271,7 @@ mod tests {
                 kind: crate::history::HistoryKind::Dictation,
                 raw_text: "hello".into(),
                 final_text: "hello".into(),
+                ocr_prompt: None,
                 application: None,
                 processing: None,
                 audio_ms: 1_000,
@@ -271,6 +300,7 @@ mod tests {
                 .contains("no dictation with kept audio is in History")
         );
 
+        history.flush();
         labs.keep_recordings = true;
         labs.copy_dictation_audio = true;
         crate::labs::apply(&labs);

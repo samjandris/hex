@@ -1,4 +1,3 @@
-import AVFAudio
 import Foundation
 import UIKit
 import WebKit
@@ -75,48 +74,6 @@ struct WarmStartTimeline {
     }
 }
 
-/// 16-bit mono PCM chunks from the page, written as a WAV file on a serial background queue.
-final class KeyboardPCMFile: @unchecked Sendable {
-    private static let writerQueue = DispatchQueue(label: "anomaly.hex.keyboard.pcm-writer", qos: .userInitiated)
-    let url: URL
-    private var file: AVAudioFile?
-    private let format: AVAudioFormat
-    private var frames: AVAudioFramePosition = 0
-
-    init(url: URL, sampleRate: Double) throws {
-        self.url = url
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true) else {
-            throw CocoaError(.featureUnsupported)
-        }
-        self.format = format
-        file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
-    }
-
-    func append(_ data: Data) {
-        let count = data.count / 2
-        guard count > 0 else { return }
-        Self.writerQueue.async { [self] in
-            guard let file, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else { return }
-            buffer.frameLength = AVAudioFrameCount(count)
-            data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress, let target = buffer.int16ChannelData?[0] else { return }
-                memcpy(target, base, count * 2)
-            }
-            try? file.write(from: buffer)
-            frames += AVAudioFramePosition(count)
-        }
-    }
-
-    var sampleRate: Double { format.sampleRate }
-
-    func close() -> AVAudioFramePosition {
-        Self.writerQueue.sync {
-            file = nil
-            return frames
-        }
-    }
-}
-
 @MainActor
 final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     enum Event {
@@ -124,6 +81,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         case samples(Data, peak: Float)
         /// The page's audio context or microphone track changed (`KeyboardCapturePageState`).
         case state(KeyboardCapturePageState)
+        /// What the page found WebKit able to do, as it loads: Lockdown Mode leaves the keyboard
+        /// with no microphone at all (`KeyboardCaptureAvailability`).
+        case capability(KeyboardWebCaptureCapability)
         case stopped
         case loaded
         case failed(String)
@@ -134,6 +94,27 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private let webView: WKWebView
     private var isLoaded = false
     private var startWhenLoaded = false
+    private var capturing = false
+    private var stopWaiters: [() -> Void] = []
+    private(set) var isTornDown = false
+
+    /// The stopped message follows track.stop and AudioContext.close. If WebKit hangs,
+    /// destroy its page before releasing the session rather than racing a live microphone.
+    func afterStopped(_ completion: @escaping () -> Void) {
+        guard capturing else { completion(); return }
+        stopWaiters.append(completion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+            guard !stopWaiters.isEmpty else { return }
+            tearDown()
+        }
+    }
+
+    private func didStop() {
+        capturing = false
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        waiters.forEach { $0() }
+    }
     /// When the web view was made, its page loaded and the page last asked to start (wall clock).
     let createdAt = Date().timeIntervalSince1970
     private(set) var loadedAt: TimeInterval?
@@ -164,6 +145,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     /// cancellation and noise suppression, as iOS's voice processing does; off it asks for
     /// neither, exactly as before.
     func start(microphone: String?, builtInFallback: Bool, voiceIsolation: Bool) {
+        capturing = true
         self.microphone = microphone
         self.builtInFallback = builtInFallback
         self.voiceIsolation = voiceIsolation
@@ -189,9 +171,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         webView.removeFromSuperview()
     }
 
-    func stop() {
+    func stop(discardPendingBuffer: Bool = false) {
         startWhenLoaded = false
-        webView.evaluateJavaScript("hexStop()")
+        webView.evaluateJavaScript("hexStop(\(discardPendingBuffer))")
     }
 
     #if targetEnvironment(simulator)
@@ -203,6 +185,11 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     /// Takes the web view out of the keyboard, after its content process ended, so it doesn't
     /// stay behind next to the new one the next dictation makes.
     func tearDown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        webView.evaluateJavaScript("hexStop(true)")
+        webView.loadHTMLString("", baseURL: nil)
+        didStop()
         onEvent = nil
         startWhenLoaded = false
         webView.stopLoading()
@@ -238,6 +225,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isLoaded = false
+        didStop()
         onEvent?(.processTerminated)
     }
 
@@ -267,7 +255,13 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                 ended: (body["ended"] as? Bool) ?? false,
                 at: ((body["at"] as? Double) ?? 0) / 1000
             )))
+        case "capability":
+            onEvent?(.capability(KeyboardWebCaptureCapability(
+                hasGetUserMedia: (body["mic"] as? Bool) ?? false,
+                hasAudioContext: (body["audio"] as? Bool) ?? false
+            )))
         case "stopped":
+            didStop()
             onEvent?(.stopped)
         case "error":
             onEvent?(.failed((body["message"] as? String) ?? "unknown"))
@@ -286,6 +280,9 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     // muted, the next try and its back-off, and the state the keyboard last heard (`report`).
     let constraints = null, mutedAt = 0, reopening = false, nextReopen = 0, backoff = 1000, reported = "";
     const post = (m) => webkit.messageHandlers.hex.postMessage(m);
+    // Lockdown Mode leaves WebKit without getUserMedia and the Web Audio API, which no keyboard
+    // API reports: the keyboard asks here, once per page, and says why a dictation can't start.
+    post({ type: "capability", mic: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), audio: typeof AudioContext !== "undefined" });
     const release = (s, c) => {
       if (s) s.getTracks().forEach((t) => t.stop());
       if (c) c.close().catch(() => {});
@@ -438,7 +435,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     // still holds the end of what was said before the tap: the stop waits for that buffer (at
     // most 250 ms, for a context that went quiet) before it lets the microphone go. A second
     // stop meanwhile (the keyboard hiding) stops at once.
-    async function hexStop() {
+    async function hexStop(discardBuffer = false) {
       generation++;
       const wasRunning = running;
       running = false;
@@ -446,7 +443,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       if (flushed) flushed();
       let done = () => {};
       if (wasRunning) stopping = new Promise((resolve) => (done = resolve));
-      if (wasRunning && node && ctx && ctx.state === "running") {
+      if (!discardBuffer && wasRunning && node && ctx && ctx.state === "running") {
         await new Promise((resolve) => {
           const timer = setTimeout(() => flushed && flushed(), 250);
           flushed = () => { clearTimeout(timer); flushed = null; resolve(); };
@@ -460,7 +457,7 @@ final class KeyboardWebCapture: NSObject, WKNavigationDelegate, WKUIDelegate, WK
       nextReopen = 0;
       backoff = 1000;
       reported = "";
-      if (wasRunning) post({ type: "stopped" });
+      post({ type: "stopped" });
       if (wasRunning) stopping = null;
       done();
     }

@@ -8,7 +8,10 @@ options:
 packages:
   FluidAudio:
     url: https://github.com/FluidInference/FluidAudio.git
-    exactVersion: 0.15.5
+    exactVersion: 0.18.5
+    # ASR/VAD only: omit FluidAudio's TTS (and its GPL/CC-BY-SA G2P bundle), Diarizer and
+    # NemoTextProcessing binary target so HEX and HEXKeyboard stay lean.
+    traits: []
 settings:
   base:
     DEVELOPMENT_TEAM: 582X6VKHT4
@@ -38,7 +41,7 @@ targets:
     info:
       path: HEXMobile/Info.plist
       properties:
-        CFBundleDisplayName: Hex
+        CFBundleDisplayName: Hex Lab
         # Send feedback's report key, from the build setting (HEXMobile/Feedback.xcconfig).
         BellhopReportKey: $(BELLHOP_REPORT_KEY)
         CFBundleShortVersionString: $(MARKETING_VERSION)
@@ -48,7 +51,7 @@ targets:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.samjandris.hex.mobile.keyboard-session
             CFBundleURLSchemes:
-              - hex-dictation
+              - hex-sam-dictation
         # Hex words files (docs/specs/hex-words.md): AirDrop, Files and Open in Hex copy them
         # into Documents/Inbox, and the review sheet reads them (HexInbox).
         CFBundleDocumentTypes:
@@ -68,8 +71,8 @@ targets:
                 - hexwords
               public.mime-type:
                 - application/vnd.anomaly.hex-words+json
-        NSMicrophoneUsageDescription: Hex turns speech into text. Choosing ChatGPT sends recordings to your ChatGPT account.
-        NSSpeechRecognitionUsageDescription: Hex uses Apple Speech to transcribe on this iPhone when you select an on-device model.
+        NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+        NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
         NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
@@ -125,9 +128,9 @@ targets:
     info:
       path: HEXKeyboard/Info.plist
       properties:
-        CFBundleDisplayName: Hex Keyboard
-        NSMicrophoneUsageDescription: Hex turns speech into text. Choosing ChatGPT sends recordings to your ChatGPT account.
-        NSSpeechRecognitionUsageDescription: Hex uses Apple Speech to transcribe on this iPhone when you select an on-device model.
+        CFBundleDisplayName: Hex Lab Keyboard
+        NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+        NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -161,7 +164,7 @@ targets:
     info:
       path: HEXWidgets/Info.plist
       properties:
-        CFBundleDisplayName: Hex
+        CFBundleDisplayName: Hex Lab
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

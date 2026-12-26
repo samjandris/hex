@@ -18,6 +18,9 @@ use std::time::Instant;
 
 use crate::dictation::processor::ProcessingObservation;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod warmth;
+
 /// How long the model gets before the corrected transcript is pasted.
 pub(crate) const TIME_BUDGET: Duration = Duration::from_secs(2);
 
@@ -81,7 +84,6 @@ pub(crate) fn stage(
     text: &str,
     numbers_only: bool,
     cancelled: &AtomicBool,
-    surrounding: &str,
 ) -> (String, Option<ProcessingObservation>) {
     // The lab's switch first: with it off, nothing here reads Apple
     // Intelligence's availability, which is a bridge call and a shared lock.
@@ -91,13 +93,6 @@ pub(crate) fn stage(
     if cancelled.load(Ordering::Acquire) {
         // A cancelled job starts no model work, and reads no availability.
         return (text.to_owned(), None);
-    }
-    // This fork: a ChatGPT sign-in cleans with ChatGPT instead.
-    if crate::chatgpt::signed_in() {
-        return match plan(true, true, numbers_only, cancelled, text) {
-            Plan::Clean => crate::chatgpt::cleanup_stage(text, surrounding),
-            Plan::Skip | Plan::Unavailable => (text.to_owned(), None),
-        };
     }
     let reason = unavailable_reason();
     let step = plan(true, reason.is_none(), numbers_only, cancelled, text);
@@ -127,7 +122,7 @@ fn outcome(text: &str, step: Plan) -> (String, Option<ProcessingObservation>) {
 /// dictation shows its processing stage, since a cleanup-only dictation runs
 /// no other step.
 pub(crate) fn runs_here() -> bool {
-    crate::labs::clean_up() && (crate::chatgpt::signed_in() || unavailable_reason().is_none())
+    crate::labs::clean_up() && unavailable_reason().is_none()
 }
 
 #[cfg(target_os = "macos")]
@@ -1193,7 +1188,7 @@ mod tests {
     #[test]
     fn a_cancelled_stage_starts_nothing() {
         let cancelled = AtomicBool::new(true);
-        let (text, observation) = stage("ship it", false, &cancelled, "");
+        let (text, observation) = stage("ship it", false, &cancelled);
         assert_eq!(text, "ship it");
         assert!(observation.is_none());
     }

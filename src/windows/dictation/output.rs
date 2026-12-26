@@ -10,13 +10,63 @@ use color_eyre::eyre::Result;
 use crate::control::PrintedTranscript;
 use crate::dictation::modes::output::{
     DeliveryInput, DeliveryOutcome, EMPTY_PROCESSED_ERROR, EMPTY_TRANSCRIPT_ERROR, InsertPlan,
-    InsertResult, OutputAdapter, OutputTarget, PreparedTranscript, deliver, prepare_transcript,
-    resolve_paste_last,
+    InsertResult, OutputAdapter, OutputTarget, PreparedTranscript, current_last, deliver,
+    prepare_transcript, resolve_paste_last,
 };
 use crate::dictation::paste_last::LastDictation;
 use crate::windows::paste::{CaptureWindow, Paste, WindowsPaster};
 
-use super::{Job, JobResult, OutputKind};
+use super::{Job, OutputJob, OutputKind};
+use crate::desktop::events::{EventLog, VoiceEvent, VoiceState, now_ms};
+
+/// Emits the listener's voice state for the HUD and Activity.
+pub(super) fn emit_state(events: &mut EventLog, state: VoiceState, device: &str) -> Result<()> {
+    events.emit(&VoiceEvent::State {
+        timestamp_ms: now_ms(),
+        state,
+        device: device.into(),
+    })?;
+    Ok(())
+}
+
+/// Queues Paste last and keeps the HUD's job FIFO aligned with it.
+pub(super) fn submit_paste_last(
+    jobs: &std::sync::mpsc::SyncSender<OutputJob>,
+    events: &mut EventLog,
+    pending: &mut usize,
+    next_job_id: &mut u64,
+    job_ids: &mut std::collections::VecDeque<u64>,
+) -> Result<()> {
+    match jobs.try_send(OutputJob::PasteLast) {
+        Ok(()) => {
+            *pending += 1;
+            *next_job_id += 1;
+            job_ids.push_back(*next_job_id);
+        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            super::fail(events, "dictation output queue is full")?
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            return Err(color_eyre::eyre::eyre!(
+                "Windows dictation worker is unavailable"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct JobResult {
+    pub(super) kind: OutputKind,
+    pub(super) text: Option<String>,
+    pub(super) latency_ms: u32,
+    pub(super) result: Result<(), String>,
+    /// Labs › Stop phrase took every word the capture heard: an empty result
+    /// reads as a plain discard, not a voice prompt that asked for nothing.
+    pub(super) stop_phrase_only: bool,
+    /// The text went to the clipboard instead of into a window: the shell was
+    /// in front, or Labs › Copy dictation only is on.
+    pub(super) copied: bool,
+}
 
 struct WindowsOutputAdapter<'a> {
     paster: &'a mut Result<WindowsPaster>,
@@ -47,11 +97,11 @@ impl OutputAdapter for WindowsOutputAdapter<'_> {
                     .paste(text, self.terminal_paste, self.return_to, standalone)
                     .map_err(|error| format!("{error:#}"))?;
                 if pasted == Paste::Sent && send {
-                    paster
+                    let sent = paster
                         .press_return()
                         .map_err(|error| format!("{error:#}"))?;
                     Ok(InsertResult {
-                        sent: true,
+                        sent,
                         copied: false,
                     })
                 } else {
@@ -82,9 +132,18 @@ pub(super) fn process_dictation_job(
     transformations: &crate::personal_commands::TransformationClient,
 ) -> JobResult {
     let started = Instant::now();
-    let target = OutputTarget::from_flavour(job.flavour, job.print.is_some());
+    let target = match OutputTarget::from_flavour(job.flavour, job.print.is_some()) {
+        // A recording the microphone interrupted is copied, not pasted: what
+        // disrupted the microphone may have taken focus.
+        OutputTarget::Paste if job.salvaged => OutputTarget::CopyOnlyPaste,
+        OutputTarget::RawPaste if job.salvaged => OutputTarget::RawCopyOnlyPaste,
+        target => target,
+    };
+
     let inference_started = Instant::now();
     let mut transcription_model = None;
+    let mut heard_language = None;
+    let mut ocr_prompt = None;
     let transcription = job.transcript.wait().map(|transcribed| {
         tracing::info!(
             source = transcribed.source.label(),
@@ -93,11 +152,14 @@ pub(super) fn process_dictation_job(
             "transcribed Windows dictation"
         );
         transcription_model = transcribed.model;
+        heard_language = transcribed.language;
+        ocr_prompt = transcribed.ocr_prompt;
         transcribed.text
     });
     let inference_ms = inference_started.elapsed().as_millis() as u64;
     let mut context = job.context.finish();
     context.transcription_model = transcription_model;
+    context.heard_language = heard_language;
     let mut copied = false;
     let mut stop_phrase_only = false;
     let result = transcription.and_then(|raw_text| {
@@ -119,13 +181,15 @@ pub(super) fn process_dictation_job(
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
-            mode_runtime.process(
-                &raw_text,
-                &job.language,
-                &context,
-                transformations,
-                crate::dictation::processor::Source::Dictation,
-            )
+            crate::dictation::cleanup::for_capture(job.remote_model.is_some(), || {
+                mode_runtime.process(
+                    &raw_text,
+                    &job.language,
+                    &context,
+                    transformations,
+                    crate::dictation::processor::Source::Dictation,
+                )
+            })
         } else {
             crate::dictation::processor::Processed::unchanged(&raw_text)
         };
@@ -133,6 +197,7 @@ pub(super) fn process_dictation_job(
             target,
             raw_text,
             text: processed.text,
+            ocr_prompt,
             nothing: processed.nothing,
             application: context.application,
             bundle_name: None,
@@ -141,6 +206,7 @@ pub(super) fn process_dictation_job(
             inference_ms,
             total_started: started,
             recording: job.recording.take(),
+            remote_model: job.remote_model.take(),
             allow_yolo: job.by_shortcut,
         };
         let mut adapter = WindowsOutputAdapter {
@@ -187,6 +253,7 @@ pub(super) fn process_dictation_job(
 
 pub(super) fn process_paste_last(
     paster: &mut Result<WindowsPaster>,
+    history: Option<&crate::history::History>,
     last_dictation: &Mutex<Option<LastDictation>>,
 ) -> JobResult {
     let started = Instant::now();
@@ -195,6 +262,7 @@ pub(super) fn process_paste_last(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
+    let last = current_last(last.as_ref(), history);
     let result = resolve_paste_last(last.as_ref(), None)
         .map_err(str::to_owned)
         .and_then(|last| {

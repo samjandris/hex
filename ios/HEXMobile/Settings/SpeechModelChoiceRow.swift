@@ -6,17 +6,14 @@ import SwiftUI
 enum SpeechModelChoice: String, CaseIterable, Hashable {
     case english
     case multilingual
-    case chatGPT
 
     static var current: SpeechModelChoice {
-        if ChatGPTSettings.selected { return .chatGPT }
-        return MultilingualParakeetSettings().isEnabled ? .multilingual : .english
+        MultilingualParakeetSettings().isEnabled ? .multilingual : .english
     }
 
     var label: String {
         switch self {
-        case .chatGPT: "ChatGPT"
-        case .english: KeyboardParakeetSettings.fits() ? String(localized: "English") : String(localized: "On device")
+        case .english: String(localized: "English")
         case .multilingual: String(localized: "Multilingual")
         }
     }
@@ -26,8 +23,6 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
     @MainActor
     var detail: String {
         switch self {
-        case .chatGPT:
-            String(localized: "Sends each finished recording to your ChatGPT account. Clean up what I say also sends the transcript for editing.")
         case .english:
             String(localized: "A \(KeyboardParakeetDownload.format(KeyboardParakeetDownload.bytes)) download on Wi-Fi")
         case .multilingual:
@@ -43,15 +38,9 @@ enum SpeechModelChoice: String, CaseIterable, Hashable {
     @MainActor
     func select() {
         guard self != Self.current else { return }
-        let changesProvider = ChatGPTSettings.selected || self == .chatGPT
-        ChatGPTSettings.selected = self == .chatGPT
         SpeechModelDownloadNetwork.shared.forgetMobileData()
         MultilingualParakeetSettings().isEnabled = self == .multilingual
-        if changesProvider {
-            DictationController.shared.prepareAfterSpeechModelChange()
-        } else {
-            DictationController.shared.multilingualParakeetChanged()
-        }
+        DictationController.shared.multilingualParakeetChanged()
         DictationController.shared.startKeyboardParakeetDownloadIfWanted()
     }
 }
@@ -70,7 +59,6 @@ extension SpeechModelChoice {
         hexDictatesWith: KeyboardParakeetPlan.Model?
     ) -> KeyboardParakeetPlan.Model? {
         switch picked {
-        case .chatGPT: return nil
         case .multilingual:
             guard englishDownloaded, multilingualDownloaded, multilingualLoaded, hexDictatesWith != .parakeetV2 else { return nil }
             return .parakeetV2
@@ -91,25 +79,21 @@ struct SpeechModelChoiceRow: View {
         VStack(alignment: .leading, spacing: 8) {
             SettingsAdaptiveRow(title: String(localized: "Model")) {
                 SettingsSegments(
-                    items: KeyboardParakeetSettings.fits() ? SpeechModelChoice.allCases : [.english, .chatGPT],
+                    items: SpeechModelChoice.allCases,
                     selected: choice,
                     label: \.label,
                     onSelect: onSelect
                 )
             }
-            if choice == .chatGPT || KeyboardParakeetSettings.fits() {
-                Text(choice.detail)
-                    .font(.subheadline)
-                    .foregroundStyle(HexTheme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("speech-model-choice-detail")
-            }
-            if choice != .chatGPT && KeyboardParakeetSettings.fits() {
-                Text("Other languages use Apple's speech recognition. Switching models downloads the new one and removes the old.")
-                    .font(.footnote)
-                    .foregroundStyle(HexTheme.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text(choice.detail)
+                .font(.subheadline)
+                .foregroundStyle(HexTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("speech-model-choice-detail")
+            Text("Other languages use Apple's speech recognition. Switching models downloads the new one and removes the old.")
+                .font(.footnote)
+                .foregroundStyle(HexTheme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

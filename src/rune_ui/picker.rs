@@ -1,4 +1,4 @@
-//! The speech model: the local transcription picker, a modal that compares
+//! The local speech model picker: a modal that compares
 //! the saved language's first three models side by side
 //! ([`compare`]) and lists every model a step away
 //! ([`list`]), and the Language select below the model in
@@ -13,12 +13,14 @@
 mod compare;
 mod facts;
 mod list;
+pub(super) mod remote;
 
 use rune::{El, col, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Placement, Select, SelectAppearance};
 
 use super::controls::{
-    ButtonKind, Paint, button, modal_sheet, pressable_row, row_switch, segmented,
+    ButtonKind, DESCRIPTION, MODAL, Paint, button, modal_sheet, pressable_row, row_switch,
+    segmented,
 };
 use super::lists::{Tone, error_panel};
 use super::{Modal, Request, Ui};
@@ -85,6 +87,8 @@ pub(super) enum View {
 
 #[derive(Default)]
 pub(super) struct Picker {
+    /// Remote Dictation's Console, Custom API, and OpenCode state.
+    pub(super) remote: remote::State,
     pub(super) view: View,
     /// The language shown in the picker when browsing another language; `None`
     /// follows `settings.transcription.language`.
@@ -138,6 +142,12 @@ impl Picker {
     }
 
     pub(super) fn selected_ready(&self, settings: &AppSettings) -> bool {
+        if crate::app_settings::remote_transcription_enabled(settings) {
+            // Remote backends dictate only with a saved selection. Catalog and
+            // session state stay on each card, so this check stays local: no
+            // network and no catalog read.
+            return remote::selection_missing_reason(&settings.remote_transcription).is_none();
+        }
         transcription_models::validate(&settings.transcription)
             .is_ok_and(|model| self.ready(&model, &settings.transcription.language))
     }
@@ -351,7 +361,7 @@ pub(super) fn benchmark_detail(record: &BenchmarkRecord) -> String {
                 .map_or_else(|| tr("Hardware unknown").to_owned(), str::to_owned),
         );
     }
-    parts.push(tr("Speed: upstream figure; hardware and method unknown").to_owned());
+    parts.push(tr("Speed: upstream figure. Hardware and method unknown.").to_owned());
     parts.join(" · ")
 }
 
@@ -558,7 +568,7 @@ fn compare_heading(ui: &Ui, p: Paint, language: &str, menus: &mut Vec<El>) -> El
             }
         })
         .build(p.k, menus)
-        .on_press_tx(super::controls::revealing_press(
+        .on_press(super::controls::revealing_press(
             open,
             "picker-language-content".to_owned(),
             Some(format!("option{selected}")),
@@ -571,7 +581,13 @@ fn compare_heading(ui: &Ui, p: Paint, language: &str, menus: &mut Vec<El>) -> El
     let (before, after) = template
         .split_once("{language}")
         .map_or((template.trim(), ""), |(b, a)| (b.trim(), a.trim()));
-    let mut line = row().key("picker-title").gap(8.0).center_y().grow(1.0);
+    let mut line = row()
+        .key("picker-title")
+        .gap(8.0)
+        .center_y()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
     if !before.is_empty() {
         line = line.child(
             text(before.to_owned())
@@ -579,7 +595,9 @@ fn compare_heading(ui: &Ui, p: Paint, language: &str, menus: &mut Vec<El>) -> El
                 .role("heading")
                 .level(2)
                 .font(p.k.ty.body_medium)
-                .color(p.text()),
+                .color(p.text())
+                .shrink()
+                .truncate(),
         );
     }
     line = line.child(picker_select);
@@ -587,7 +605,9 @@ fn compare_heading(ui: &Ui, p: Paint, language: &str, menus: &mut Vec<El>) -> El
         let mut trailing = text(after.to_owned())
             .key("title-after")
             .font(p.k.ty.body_medium)
-            .color(p.text());
+            .color(p.text())
+            .shrink()
+            .truncate();
         if before.is_empty() {
             trailing = trailing.role("heading").level(2);
         }
@@ -603,7 +623,13 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
     let language = language(ui).to_owned();
     let mut menus = Vec::new();
     let view = ui.picker.view;
+    let panel_width = if p.viewport.0 > 0.0 {
+        PANEL_WIDTH.min((p.viewport.0 - 2.0 * MODAL.margin).max(0.0))
+    } else {
+        PANEL_WIDTH
+    };
     let inset = match view {
+        View::Compare if panel_width < PANEL_WIDTH => 16.0,
         View::Compare => 24.0,
         View::All => 16.0,
     };
@@ -664,9 +690,9 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
                 &transcription_models::picker_models(&language),
             );
             header = header
-                .pl(24.0)
+                .pl(inset)
                 .child(compare_heading(ui, p, &language, &mut menus));
-            compare::body(ui, p, &entries, &language)
+            compare::body(ui, p, &entries, &language, panel_width)
         }
         View::All => {
             let shown = shown_models(ui, &language);
@@ -715,12 +741,16 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
         }
         content = content.child(panels);
     }
+    if crate::app_settings::remote_dictation_available(&ui.settings) {
+        content = content.child(remote_scope_row(ui, p, inset));
+    }
     let content = content.child(body);
     let mut panel = col()
         .key("transcription-picker")
         .role("dialog")
         .label(title)
-        .w(PANEL_WIDTH)
+        .w_full()
+        .max_w(PANEL_WIDTH)
         .radius(p.k.radius.xl)
         .fill(c.bg_base)
         .border(p.hair, c.border_weak)
@@ -730,10 +760,15 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
         // Presses inside the panel stay inside.
         .on_press(|_: &mut Ui| {})
         .child(header);
-    // The comparison fits; the list scrolls inside the window's height.
+    // The comparison hugs its content and scrolls when a zoomed or short
+    // window constrains it; the full list scrolls inside the window's height.
     panel = match view {
-        View::Compare => panel.child(content),
-        View::All => panel.h(PANEL_HEIGHT).child(super::faded_body(
+        View::Compare => panel.child(super::list_detail::fit_scroll_body(
+            p.k,
+            "picker-compare-scroll",
+            content,
+        )),
+        View::All => panel.h_full().max_h(PANEL_HEIGHT).child(super::faded_body(
             p.k,
             "model-scroll",
             content,
@@ -743,6 +778,67 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Vec<El> {
     let mut layers = Vec::from(modal_sheet(p, "picker", panel, close));
     layers.extend(menus);
     layers
+}
+
+/// Quiet line above the local model cards when Remote dictation's lab is on:
+/// what local speech is still used for and where to change remote routing.
+fn remote_scope_row(ui: &Ui, p: Paint, inset: f32) -> El {
+    let c = &p.k.c;
+    let used = remote::local_usage_summary(ui);
+    let model = remote::model_display_for(ui);
+    let dictation = crate::app_settings::remote_transcription_enabled(&ui.settings);
+    let annotate = crate::app_settings::remote_annotate_enabled(&ui.settings)
+        && remote::show_annotate_toggle(ui);
+    let scope = match (dictation, annotate) {
+        (true, true) => format!(
+            "{} · {}",
+            used,
+            tr_fill("Dictation and Annotate use {}", &model)
+        ),
+        (true, false) => format!("{} · {}", used, tr_fill("Dictation uses {}", &model)),
+        (false, true) => format!("{} · {}", used, tr_fill("Annotate uses {}", &model)),
+        (false, false) => format!("{} · {}", used, tr("Remote dictation is off")),
+    };
+    let label = tr("Remote dictation settings");
+    row()
+        .key("picker-remote-scope")
+        .px(inset)
+        .pb(8.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(scope)
+                .font(DESCRIPTION)
+                .color(p.muted())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("picker-remote-settings")
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, c.border_focus)
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(p.k.radius.sm)
+                .hover(c.hover)
+                .press(c.pressed)
+                .shrink()
+                .on_press(|ui: &mut Ui| remote::open(ui))
+                .child(text(label).font(p.k.ty.small).color(p.text()).a11y_hidden())
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_RIGHT, 14.0)
+                        .color(c.icon_muted)
+                        .a11y_hidden(),
+                ),
+        )
 }
 
 /// `model`'s preparation label and progress while the service prepares it.
@@ -778,6 +874,7 @@ fn sort_filter_row(ui: &Ui, p: Paint, language: &str) -> El {
     let sort = segmented(
         p,
         "picker-sort",
+        tr("Sort and filter models"),
         &labels,
         ui.picker.sort.index(),
         |ui: &mut Ui, index| ui.picker.sort = Sort::ALL[index],
@@ -995,6 +1092,39 @@ mod tests {
 
     fn ids(models: &[PickerModel]) -> Vec<TranscriptionModelId> {
         models.iter().map(|(model, _)| model.id).collect()
+    }
+
+    #[test]
+    fn console_selection_needs_a_saved_model_not_local_readiness() {
+        let mut settings = AppSettings::default();
+        settings.labs.remote_dictation = true;
+        settings.remote_transcription.use_for.dictation = true;
+        settings.remote_transcription.backend =
+            crate::app_settings::RemoteTranscriptionBackend::Console;
+        let picker = Picker {
+            installed: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(
+            !picker.selected_ready(&settings),
+            "Console without a saved model cannot dictate"
+        );
+        settings.remote_transcription.console.provider_key = "opencode".into();
+        assert!(
+            !picker.selected_ready(&settings),
+            "a provider without a model cannot dictate"
+        );
+        settings.remote_transcription.console.model_id = "audio-general".into();
+        assert!(
+            picker.selected_ready(&settings),
+            "Console does not need the local model"
+        );
+        settings.remote_transcription.backend =
+            crate::app_settings::RemoteTranscriptionBackend::OpencodeRemote;
+        settings.remote_transcription.opencode_remote.provider_key = "opencode".into();
+        settings.remote_transcription.opencode_remote.model_id = "audio-general".into();
+        settings.remote_transcription.opencode_remote.base_url = "not a url".into();
+        assert!(!picker.selected_ready(&settings));
     }
 
     #[test]

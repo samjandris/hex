@@ -140,16 +140,6 @@ pub(super) const IVRIT_WHISPER_ARTIFACT: GgufArtifact = GgufArtifact {
     architecture: "whisper",
     variant: Cow::Borrowed("ivrit-whisper-large-v3-turbo"),
 };
-pub(super) const SENSEVOICE_ARTIFACT: GgufArtifact = GgufArtifact {
-    filename: Cow::Borrowed("SenseVoiceSmall-Q8_0.gguf"),
-    stored_as: None,
-    revision: "4a08b8e900b38a977e32eb08d5d0697d6e72ba04",
-    repository: "handy-computer/SenseVoiceSmall-gguf",
-    bytes: 252_684_608,
-    sha256: Cow::Borrowed("6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29"),
-    architecture: "sensevoice",
-    variant: Cow::Borrowed("sensevoice-small"),
-};
 pub(super) const COHERE_ARTIFACT: GgufArtifact = GgufArtifact {
     filename: Cow::Borrowed("cohere-transcribe-03-2026-Q8_0.gguf"),
     stored_as: None,
@@ -160,6 +150,48 @@ pub(super) const COHERE_ARTIFACT: GgufArtifact = GgufArtifact {
     architecture: "cohere_asr",
     variant: Cow::Borrowed("cohere-transcribe-03-2026"),
 };
+// Cohere Transcribe 2.0 (2.15B, Apache-2.0) and 2.0 Nano (0.45B, Apache-2.0),
+// converted to GGUF and quantized to Q8_0 by handy-computer:
+// 2.0 holds 1,112 F32 + 667 Q8_0 tensors; Nano holds 580 F32 + 335 Q8_0 tensors.
+pub(super) const COHERE_2_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("cohere-transcribe-2.0-Q8_0.gguf"),
+    stored_as: None,
+    revision: "c5ee570b152bafdede71a08da15a10526d889209",
+    repository: "handy-computer/cohere-transcribe-2.0-gguf",
+    bytes: 2_352_361_856,
+    sha256: Cow::Borrowed("5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"),
+    architecture: "cohere_v2",
+    variant: Cow::Borrowed("cohere-transcribe-2.0"),
+};
+pub(super) const COHERE_2_NANO_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("cohere-transcribe-2.0-nano-Q8_0.gguf"),
+    stored_as: None,
+    revision: "e964315c3683c5c767418452ccce0819f455ac11",
+    repository: "handy-computer/cohere-transcribe-2.0-nano-gguf",
+    bytes: 527_797_280,
+    sha256: Cow::Borrowed("2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"),
+    architecture: "cohere_v2",
+    variant: Cow::Borrowed("cohere-transcribe-2.0-nano"),
+};
+// minpeter's KoASR Nano 450M v5.1.3 (Apache-2.0), a Korean and Korean-English
+// fine-tune of Cohere Transcribe 2.0 Nano (#4463). The file has Nano's
+// `cohere_v2` graph and its 580 F32 + 335 Q8_0 tensors at the same size, so it
+// runs on the same runtime with no engine change; Hex checked the size,
+// checksum, and header of this revision.
+pub(super) const KOASR_NANO_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("koasr-nano-450m-v5.1.3-Q8_0.gguf"),
+    stored_as: None,
+    revision: "f052263e538c844f503483e1acc9aaec262c75d9",
+    repository: "minpeter/koasr-nano-450m-gguf",
+    bytes: 527_797_280,
+    sha256: Cow::Borrowed("6d622caeccf1562ae0ba5a58f62c0210abed43f0be16b093015fbf25ab18c93d"),
+    architecture: "cohere_v2",
+    variant: Cow::Borrowed("koasr-nano-450m-v5.1.3"),
+};
+/// The languages KoASR Nano's card lists and measures; its file inherits
+/// Nano's 14-language table, but the fine-tune was trained and tested on
+/// these six only.
+pub(super) const KOASR_NANO_LANGUAGES: &[&str] = &["ko", "en", "ja", "zh", "de", "fr"];
 // Conway Research's Parakeet TDT v3 fine-tunes (CC-BY-4.0), converted to
 // Q8_0 with transcribe.cpp's Parakeet converter; each repository holds the
 // recipe.

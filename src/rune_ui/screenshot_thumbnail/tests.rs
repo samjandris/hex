@@ -8,6 +8,8 @@ thread_local! {
     /// What the editor lent or gave back, for a test standing in for the
     /// stack's overlay.
     pub(super) static LENT: std::cell::RefCell<Vec<(u64, Lent)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Cards the editor dismissed after a copy (Labs › Close editor after copy).
+    pub(super) static DISMISSED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn shot(size: [u32; 2]) -> Shot {
@@ -49,8 +51,12 @@ fn desktop(size: [u32; 2], hue: u8) -> Shot {
             });
         }
     }
+    golden_shot(size, rgba)
+}
+
+fn golden_shot(size: [u32; 2], rgba: Vec<u8>) -> Shot {
     let images = rune::ImageCache::new(std::sync::Arc::new(|| {}));
-    let image = images.rgba(w, h, rgba);
+    let image = images.rgba(size[0], size[1], rgba);
     image.wait().unwrap();
     while image.pixels().size() == (0, 0) {
         std::thread::yield_now();
@@ -66,29 +72,51 @@ fn desktop(size: [u32; 2], hue: u8) -> Shot {
 }
 
 fn recording(mut shot: Shot) -> Shot {
+    shot.path = PathBuf::from("/tmp/Hex Recording.mov");
     shot.recording = Some(Recording {
         duration_ms: 12_400,
+        bytes: Some(12_000_000),
+        has_audio: true,
         words: Vec::new(),
     });
     shot
 }
 
-/// Three cards on a display tall enough for them: an older window shot, a
-/// recording, and the newest shot in the corner.
+fn silent_recording() -> Shot {
+    let mut shot = desktop([720, 720], 0);
+    shot.path = PathBuf::from("/tmp/Hex Silent Recording.mov");
+    shot.recording = Some(Recording {
+        duration_ms: 15_000,
+        bytes: Some(867_000),
+        has_audio: false,
+        words: Vec::new(),
+    });
+    shot
+}
+
+fn copied(shot: Shot) -> Cards {
+    let note = files::copied_note(shot.recording.is_some());
+    let mut cards = Cards::one(shot, true);
+    let id = cards.cards[0].id;
+    cards.note(id, note.into(), &mut Tx::default());
+    cards
+}
+
+/// A portrait screenshot, a landscape movie with audio and a silent square movie.
 fn stack() -> Cards {
     Cards::still(
         vec![
-            desktop([1200, 900], 1),
-            recording(desktop([1440, 900], 2)),
-            desktop([1440, 900], 0),
+            desktop([390, 844], 1),
+            recording(desktop([1280, 720], 2)),
+            silent_recording(),
         ],
         STACK_SCREEN,
         None,
     )
 }
 
-/// The display the stack's golden rests on.
-const STACK_SCREEN: (f32, f32) = (420.0, 560.0);
+/// Exactly three cards, two gaps and the top and bottom screen insets.
+const STACK_SCREEN: (f32, f32) = (420.0, 504.0);
 
 fn render(gpu: &rune::render::Gpu, cards: Cards, dark: bool) -> (u32, u32, Vec<u8>) {
     let screen = cards.screen;
@@ -122,8 +150,8 @@ fn render(gpu: &rune::render::Gpu, cards: Cards, dark: bool) -> (u32, u32, Vec<u
     (w, h, target.read(&gpu.device))
 }
 
-/// A card at rest, under the pointer, holding a recording's length, and
-/// three stacked, against `tests/golden/screenshot-thumbnail-*.png`;
+/// Card shapes, actions, recording badges, copy feedback and the mixed stack
+/// against `tests/golden/screenshot-thumbnail-*.png`;
 /// `HEX_UPDATE_GOLDENS=1` rewrites them and `HEX_GOLDEN_RENDERS` also
 /// writes them there. Without a GPU adapter it skips. Checked on Linux
 /// only, like every golden.
@@ -136,21 +164,41 @@ fn thumbnail_goldens() {
     };
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let mut misses = Vec::new();
-    for name in ["rest", "hover", "recording", "stack", "trash", "trash-over"] {
+    for name in [
+        "rest",
+        "portrait",
+        "ultrawide",
+        "hover",
+        "hover-black",
+        "copied",
+        "recording",
+        "recording-hover",
+        "recording-copied",
+        "recording-silent",
+        "stack",
+    ] {
         for dark in [false, true] {
             let theme = if dark { "dark" } else { "light" };
             let name_theme = format!("screenshot-thumbnail-{name}-{theme}");
+            let screenshot = || desktop([1440, 900], 0);
+            let movie = || recording(desktop([1280, 720], 2));
             let cards = match name {
-                "rest" => Cards::one(desktop([1440, 900], 0), false),
-                "hover" => Cards::one(desktop([1440, 900], 0), true),
-                "recording" => Cards::one(recording(desktop([1440, 900], 0)), false),
-                "trash" | "trash-over" => {
-                    let mut cards = stack();
-                    let id = cards.cards[2].id;
-                    cards.drag_still(id, name == "trash-over");
-                    cards
+                "rest" => Cards::one(screenshot(), false),
+                "portrait" => Cards::one(desktop([390, 844], 1), false),
+                "ultrawide" => Cards::one(desktop([1600, 400], 2), false),
+                "hover" => Cards::one(screenshot(), true),
+                "hover-black" => {
+                    // Fill the entire card with opaque black, including behind Trash.
+                    let black = golden_shot([408, 288], [0, 0, 0, 255].repeat(408 * 288));
+                    Cards::one(black, true)
                 }
-                _ => stack(),
+                "copied" => copied(screenshot()),
+                "recording" => Cards::one(movie(), false),
+                "recording-hover" => Cards::one(movie(), true),
+                "recording-copied" => copied(movie()),
+                "recording-silent" => Cards::one(silent_recording(), false),
+                "stack" => stack(),
+                _ => unreachable!("unknown thumbnail fixture {name}"),
             };
             let (w, h, pixels) = render(&gpu, cards, dark);
             let path = folder.join(format!("{name_theme}.png"));
@@ -167,9 +215,8 @@ fn thumbnail_goldens() {
 /// `HEX_SCREENSHOT_FRAMES=<folder>` writes, at 60 fps and dark, a card
 /// growing in from a window shot's rectangle and leaving (`thumbnail/`),
 /// and three captures landing one after another, the older cards making
-/// room, then the middle one closing (`stack/`), and a card dragged to the
-/// Trash zone and dropped (`trash/`). Without the variable or a
-/// GPU adapter it does nothing.
+/// room, then the middle one closing (`stack/`). Without the variable or
+/// a GPU adapter it does nothing.
 #[test]
 fn thumbnail_frames() {
     let Some(folder) = std::env::var_os("HEX_SCREENSHOT_FRAMES") else {
@@ -235,53 +282,8 @@ fn thumbnail_frames() {
             _ => {}
         },
     );
-    // A card carried to the Trash zone, held there, and let go: the zone
-    // comes in, warms as the pointer nears, grips, and takes the card
-    // (`trash/`). The picture macOS drags isn't the overlay's to draw.
-    frames(
-        &gpu,
-        &folder.join("trash"),
-        TRASH_SCREEN,
-        150,
-        |index, rt| {
-            rt.update(|s: &mut Cards, tx| {
-                match index {
-                    0 => {
-                        trash_zone::clear();
-                        let mut cards = stack();
-                        cards.screen = TRASH_SCREEN;
-                        cards.land();
-                        *s = cards;
-                    }
-                    10 => {
-                        let id = s.cards[2].id;
-                        s.drag_began_with(id, tx, true);
-                    }
-                    _ => {}
-                }
-                let zone = s.trash.zone();
-                let [x, y] = trash_zone::center(zone);
-                if (10..100).contains(&index) {
-                    // In from the stack over forty frames, then held.
-                    let t = (index.saturating_sub(25) as f32 / 40.0).min(1.0);
-                    trash_zone::track([x + 260.0 * (1.0 - t), y - 40.0 * (1.0 - t)]);
-                }
-                if index == 100 {
-                    let path = s.cards[2].shot.path.clone();
-                    if let Some((id, from)) = trash_zone::take([x, y], &path) {
-                        s.swallow(id, from, tx);
-                    }
-                }
-                step(s, index as f64 / 60.0, tx, false);
-                tx.animated();
-            });
-        },
-    );
 }
 
-/// The display the Trash sequence plays on: the stack's, with room beside
-/// it for the zone and the card's way there.
-const TRASH_SCREEN: (f32, f32) = (760.0, 560.0);
 /// `count` frames of an empty stack on a `screen`-sized display, after
 /// `step` changes it at each frame's index, to `out`.
 fn frames(
@@ -319,16 +321,10 @@ fn frames(
 }
 
 #[test]
-fn its_corners_nest_in_the_displays_and_match_the_capsule() {
-    assert_eq!(RADIUS, SCREEN_RADIUS - INSET);
-    assert_eq!(RADIUS, super::super::capture_capsule::surface::SHELL_RADIUS);
-    assert_eq!(CLOSE_RADIUS + CLOSE_INSET, RADIUS);
-}
-
-#[test]
-fn the_card_keeps_the_shots_shape() {
-    assert_eq!(card_size(&shot([1600, 400])), (240.0, 60.0));
-    assert_eq!(card_size(&shot([300, 900])), (56.0, 168.0));
+fn the_card_size_is_independent_of_the_capture_shape() {
+    for size in [[1600, 400], [300, 900], [204, 144], [32, 32]] {
+        assert_eq!(card_size(&shot(size)), (204.0, 144.0), "{size:?}");
+    }
 }
 
 #[test]
@@ -362,10 +358,11 @@ fn auto_close_closes_only_a_card_left_alone() {
     assert_eq!(cards.cards[0].id, newest);
     // Its countdown starts once the pointer leaves it.
     cards.hover(None);
-    step(&mut cards, 10.0, &mut tx, true);
-    step(&mut cards, 10.0 + AUTO_CLOSE_S - 0.1, &mut tx, true);
+    let left = 2.0 * AUTO_CLOSE_S;
+    step(&mut cards, left, &mut tx, true);
+    step(&mut cards, left + AUTO_CLOSE_S - 0.1, &mut tx, true);
     assert_eq!(cards.cards.len(), 1);
-    step(&mut cards, 10.0 + AUTO_CLOSE_S, &mut tx, true);
+    step(&mut cards, left + AUTO_CLOSE_S, &mut tx, true);
     assert!(cards.cards.is_empty());
     // Both close as ✕ closes them, for Restore Last Capture.
     assert_eq!(cards.closed.len(), 2);
@@ -389,22 +386,22 @@ fn the_newest_rests_in_the_corner_and_the_older_ones_above_it() {
 }
 
 #[test]
-fn cards_of_any_shape_share_the_corners_right_edge() {
+fn mixed_captures_fill_three_equal_slots_along_the_right_edge() {
     let cards = stack();
     let slots = cards.slots();
     let right = STACK_SCREEN.0 - INSET;
-    for (_, [x, _, w, _]) in &slots {
+    assert_eq!(slots.len(), 3);
+    for (index, (_, [x, y, w, h])) in slots.into_iter().enumerate() {
+        assert_eq!((w, h), (204.0, 144.0));
         assert_eq!(x + w, right);
+        assert_eq!(y, INSET + index as f32 * (h + GAP));
     }
-    // Each keeps its shot's shape inside the same largest size: a 4:3 shot
-    // is narrower than a 16:10 one.
-    assert_eq!(slots[0].1[2..], [224.0, 168.0]);
-    assert_eq!(slots[2].1[2..], [240.0, 150.0]);
 }
 
 #[test]
 fn the_oldest_cards_close_once_the_stack_reaches_the_top() {
-    let mut cards = Cards::still(Vec::new(), (800.0, 400.0), None);
+    // One point short of fitting the third card.
+    let mut cards = Cards::still(Vec::new(), (STACK_SCREEN.0, STACK_SCREEN.1 - 1.0), None);
     let ids: Vec<u64> = (0..4)
         .map(|_| cards.push(shot([1440, 900]), None, None))
         .collect();
@@ -474,6 +471,22 @@ fn snappier_thumbnail_and_flight_timings_stay_critically_damped() {
         REDUCED,
         crate::rune_ui::capture_capsule::tuning::spring(crate::rune_hud::spring::REDUCED_FADE)
     );
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
+fn opening_a_recording_uses_the_default_player() {
+    let path = std::path::Path::new("/tmp/clip.mov");
+    let cmd = files::open_in_player_command(path);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    #[cfg(target_os = "macos")]
+    assert_eq!(cmd.get_program(), "/usr/bin/open");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(cmd.get_program(), "xdg-open");
+    assert_eq!(args, vec!["/tmp/clip.mov".to_owned()]);
 }
 
 #[test]
@@ -584,77 +597,27 @@ fn the_shutter_flashes_what_was_shot_and_keeps_the_overlay_for_its_card() {
 }
 
 #[test]
-fn the_trash_zone_keeps_any_languages_label_inside_it() {
-    struct State {
-        cards: Cards,
-        label: &'static str,
-    }
-    fn view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
-        let p = crate::rune_ui::glass::paint(cx.system_dark(), cx.env().scale);
-        rune::el()
-            .size(s.cards.screen.0, s.cards.screen.1)
-            .child(trash_view::view_labelled(
-                p,
-                &s.cards,
-                cx.is_reduced_motion(),
-                s.label,
-            ))
-    }
-
-    for localized in [
-        "Move to Trash",
-        "Placer dans la corbeille",
-        "In den Papierkorb legen",
-        "Trasladar a la papelera",
-        "Переместить в Корзину",
-        "Перемістити в смітник",
-        "Áthelyezés a Kukába",
-    ] {
-        // The zone at English's width, as narrow as it ever is: a label
-        // wider than it wraps.
-        let mut cards = stack();
-        let id = cards.cards[2].id;
-        cards.drag_still(id, false);
-        let screen = cards.screen;
-        let mut rt = crate::rune_ui::offscreen::runtime(
-            State {
-                cards,
-                label: localized,
-            },
-            view,
-            screen,
-            rune::Env {
-                system_dark: true,
-                scale: 2.0,
-            },
-            rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
-        );
-        rt.settle_all();
-        rt.frame(0.0);
-
-        let (zone, _) = rt.presented("trash-zone").expect("trash-zone rect");
-        let (text_rect, _) = rt.presented("trash-label").expect("trash-label rect");
-        assert_eq!((zone[2], zone[3]), (trash_zone::WIDTH, trash_zone::HEIGHT));
-        let max_w = trash_zone::WIDTH - 2.0 * trash_zone::PAD + 0.5;
-        assert!(
-            text_rect[2] <= max_w,
-            "translation {localized:?} overflowed width: rect={text_rect:?}, max_w={max_w}"
-        );
-        assert!(
-            text_rect[0] >= zone[0] + trash_zone::PAD - 0.5
-                && text_rect[0] + text_rect[2] <= zone[0] + zone[2] - trash_zone::PAD + 0.5,
-            "translation {localized:?} escaped horizontal bounds: label={text_rect:?}, zone={zone:?}"
-        );
-        assert!(
-            text_rect[1] >= zone[1] && text_rect[1] + text_rect[3] <= zone[1] + zone[3],
-            "translation {localized:?} escaped vertical bounds: label={text_rect:?}, zone={zone:?}"
-        );
-    }
+fn only_the_dragged_file_is_protected_from_auto_close_until_its_drag_ends() {
+    let mut cards = Cards::still(vec![shot([80, 50]), shot([60, 40])], STACK_SCREEN, None);
+    let (older, newer) = (cards.cards[0].id, cards.cards[1].id);
+    let mut tx = Tx::default();
+    cards.drag_began(newer, &mut tx);
+    cards.drag_ended(older, &mut tx);
+    assert_eq!(cards.file_drag, Some(newer));
+    step(&mut cards, 0.0, &mut tx, true);
+    step(&mut cards, AUTO_CLOSE_S, &mut tx, true);
+    assert!(cards.get(older).is_none());
+    assert!(cards.get(newer).is_some());
+    cards.drag_ended(newer, &mut tx);
+    assert_eq!(cards.file_drag, None);
+    assert!(!cards.busy(newer));
+    assert!(cards.deletion.is_none());
+    assert!(cards.get(newer).is_some());
 }
 
 #[test]
-fn cards_and_trash_zone_expose_accessible_roles_and_labels() {
-    fn walk<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+fn dragging_a_file_keeps_card_labels_and_hides_delete_until_release() {
+    fn walk<'a>(node: &'a rune::rune_json::Value, out: &mut Vec<&'a rune::rune_json::Value>) {
         out.push(node);
         for child in node["children"].as_array().into_iter().flatten() {
             walk(child, out);
@@ -663,7 +626,7 @@ fn cards_and_trash_zone_expose_accessible_roles_and_labels() {
 
     let mut cards = stack();
     let (id0, id1, id2) = (cards.cards[0].id, cards.cards[1].id, cards.cards[2].id);
-    cards.drag_still(id2, false);
+    cards.hover(Some(id2));
     let screen = cards.screen;
     let mut rt = crate::rune_ui::offscreen::runtime(
         cards,
@@ -678,6 +641,22 @@ fn cards_and_trash_zone_expose_accessible_roles_and_labels() {
     rt.settle_all();
     rt.frame(0.0);
 
+    let delete = format!("card-{id2}-delete");
+    assert!(rt.presented(&delete).is_some());
+    let (card, _) = rt.presented(&format!("card-{id2}")).unwrap();
+    let (copy, _) = rt.presented(&format!("card-{id2}-copy")).unwrap();
+    let (edit, _) = rt.presented(&format!("card-{id2}-edit")).unwrap();
+    assert_eq!((copy[3], edit[3]), (44., 44.));
+    assert_eq!(copy[1], edit[1]);
+    assert_eq!(copy[1] + copy[3] * 0.5, card[1] + card[3] * 0.5);
+    assert_eq!((copy[2], edit[2]), (92., 44.));
+    assert!(copy[0] + copy[2] <= edit[0]);
+    assert_eq!((edit[0] + 6.) - (copy[0] + copy[2]), 8.);
+    rt.update(|s, tx| s.drag_began(id2, tx));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.file_drag, Some(id2));
+    assert!(rt.presented(&delete).is_none());
     let tree = rt.accessibility_json();
     let mut nodes = Vec::new();
     walk(&tree, &mut nodes);
@@ -695,39 +674,25 @@ fn cards_and_trash_zone_expose_accessible_roles_and_labels() {
 
     let c1 = find(&format!("card-{id1}"));
     assert_eq!(c1["role"].as_str(), Some("button"));
-    assert_eq!(c1["name"].as_str(), Some("Recording · 0:13"));
-
-    assert!(
-        nodes
-            .iter()
-            .all(|n| n["key"].as_str() != Some(&format!("card-{id2}"))),
-        "actively dragged card should be hidden from the accessibility tree while ghosted"
+    assert_eq!(
+        c1["name"].as_str(),
+        Some("Recording, 0:13, audio track present, 12 MB")
     );
 
-    let zone = find("trash-zone");
-    assert_eq!(zone["role"].as_str(), Some("group"));
-    assert_eq!(zone["name"].as_str(), Some("Move to Trash"));
-    assert!(
-        nodes
-            .iter()
-            .all(|n| n["key"].as_str() != Some("trash-label")),
-        "decorative inner label should be a11y-hidden"
+    let c2 = find(&format!("card-{id2}"));
+    assert_eq!(c2["role"].as_str(), Some("button"));
+    assert_eq!(
+        c2["name"].as_str(),
+        Some("Recording, 0:15, no audio track, 867 KB")
     );
-
-    // Once the drag ends, the card returns to the accessibility tree as a button.
-    rt.update(|s, tx| s.drag_ended(id2, tx));
+    rt.update(|s, tx| {
+        s.drag_ended(id2, tx);
+        s.hover(Some(id2));
+    });
     rt.settle_all();
     rt.frame(0.0);
-    let tree_after = rt.accessibility_json();
-    let mut nodes_after = Vec::new();
-    walk(&tree_after, &mut nodes_after);
-    let c2 = nodes_after
-        .iter()
-        .find(|n| n["key"].as_str() == Some(&format!("card-{id2}")))
-        .copied()
-        .expect("card-3 restored after drag ends");
-    assert_eq!(c2["role"].as_str(), Some("button"));
-    assert_eq!(c2["name"].as_str(), Some("Screenshot"));
+    assert!(rt.presented(&delete).is_some());
+    assert!(rt.state.deletion.is_none());
 }
 
 #[test]
@@ -789,6 +754,36 @@ fn flying_cards_do_not_intercept_clicks_or_hover_until_resting_and_waiting_flash
 }
 
 #[test]
+fn a_landed_recording_still_opens_on_its_sharp_first_frame() {
+    // Tall enough for two cards.
+    let mut cards = Cards {
+        screen: (1440.0, 900.0),
+        ..Cards::default()
+    };
+    let taken = Some([20.0, 20.0, 320.0, 220.0]);
+    let crisp = || Some(shot([1600, 1200]).image);
+    let still = cards.push(shot([800, 600]), taken, crisp());
+    let movie = cards.push(recording(shot([800, 600])), taken, crisp());
+    let opens_on = |cards: &Cards, id| cards.get(id).unwrap().opens_on().pixels().size();
+    assert_eq!(opens_on(&cards, still), (1600, 1200));
+    assert_eq!(opens_on(&cards, movie), (1600, 1200));
+
+    cards.land();
+    // A shot's editor reads its PNG at once; a recording's takes a second
+    // to read the movie, and must not show the thumbnail until then.
+    assert_eq!(opens_on(&cards, still), (800, 600));
+    assert_eq!(opens_on(&cards, movie), (1600, 1200));
+    assert!(
+        cards.get(movie).unwrap().sharp.is_none(),
+        "the card draws small"
+    );
+
+    // Closed, it keeps only its thumbnail.
+    cards.retire(movie);
+    assert!(cards.closed.last().unwrap().poster.is_none());
+}
+
+#[test]
 fn landing_frame_without_sharp_marks_changed_so_card_becomes_closable() {
     // Regression: when a card without a `sharp` image (small shot, restored card,
     // or an older card pushed up a slot when another screenshot arrives) finishes
@@ -826,5 +821,100 @@ fn landing_frame_without_sharp_marks_changed_so_card_becomes_closable() {
     assert!(
         !step(&mut cards, now, &mut tx, false),
         "settled card should stay idle after landing frame"
+    );
+}
+
+#[test]
+fn recording_badge_centers_at_bottom_and_hides_while_active() {
+    let cards = Cards::one(recording(desktop([1280, 720], 2)), false);
+    let id = cards.cards[0].id;
+    let mut rt = crate::rune_ui::offscreen::runtime(
+        cards,
+        card::view,
+        PREVIEW,
+        rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+        rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let card_key = format!("card-{id}");
+    let badge_key = format!("card-{id}-badge");
+    let pill_key = format!("card-{id}-badge-pill");
+    let (card, _) = rt.presented(&card_key).expect("resting recording card");
+    let (badge, opacity) = rt.presented(&badge_key).expect("recording facts badge");
+    assert_eq!(opacity, 1.0, "resting recording shows its facts badge");
+    assert_eq!(
+        badge,
+        [card[0], card[1] + card[3] - 28.0, card[2], 18.0],
+        "the badge row spans the bottom of the card"
+    );
+    let (pill, _) = rt.presented(&pill_key).expect("recording facts pill");
+    assert!(
+        (pill[0] + pill[2] * 0.5 - (card[0] + card[2] * 0.5)).abs() < 0.01,
+        "facts pill centered on the card: pill={pill:?} card={card:?}"
+    );
+    assert!(
+        (pill[1] + pill[3] - (card[1] + card[3] - 10.0)).abs() < 0.01,
+        "facts pill bottom is flush with the corner faces: pill={pill:?} card={card:?}"
+    );
+    assert!(pill[2] <= 120.0, "facts pill stays narrow: {}", pill[2]);
+
+    rt.update(|s, _| s.hover(Some(id)));
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_, opacity) = rt
+        .presented(&badge_key)
+        .expect("badge stays mounted at zero opacity");
+    assert_eq!(opacity, 0.0, "hovering fades the badge away");
+
+    rt.update(|s, tx| s.drag_began(id, tx));
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_, opacity) = rt.presented(&badge_key).expect("badge during drag");
+    assert_eq!(opacity, 1.0, "dragging brings the badge back");
+
+    rt.update(|s, tx| {
+        s.drag_ended(id, tx);
+        s.hover(None);
+    });
+    rt.settle_all();
+    rt.frame(0.0);
+    let (_, opacity) = rt.presented(&badge_key).expect("badge after drag");
+    assert_eq!(opacity, 1.0, "the badge stays after the pointer leaves");
+}
+
+#[test]
+fn idle_recording_note_clears_the_bottom_badge() {
+    let mut cards = Cards::one(recording(desktop([1280, 720], 2)), false);
+    let id = cards.cards[0].id;
+    cards.note(id, "Couldn't copy".into(), &mut Tx::default());
+    let mut rt = crate::rune_ui::offscreen::runtime(
+        cards,
+        card::view,
+        PREVIEW,
+        rune::Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+        rune::text::TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES),
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let (card, _) = rt
+        .presented(&format!("card-{id}"))
+        .expect("resting recording card");
+    let (note, _) = rt.presented("note").expect("copy failure note");
+    let (pill, _) = rt
+        .presented(&format!("card-{id}-badge-pill"))
+        .expect("recording facts pill");
+    assert_eq!(note[1], card[1] + 8.0, "resting note sits at the top inset");
+    assert!(
+        note[1] + note[3] <= pill[1],
+        "note {note:?} must clear the bottom badge {pill:?}"
     );
 }

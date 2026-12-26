@@ -3,14 +3,11 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::mpsc::Receiver;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use hound::{SampleFormat, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::events::now_ms;
@@ -43,9 +40,8 @@ mod os;
 #[path = "meeting/windows.rs"]
 mod os;
 pub(crate) mod window_title;
-/// Linux's Trash and Windows' Recycle Bin, for capture retention and the
-/// Annotate list too: distros ship no `trash` command.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// Each OS's Trash, for capture retention, the Annotate list, and a deleted
+/// model too: Linux and Windows have no `trash` command to fall back on.
 pub(crate) use os::move_to_trash;
 #[cfg(target_os = "macos")]
 pub(crate) use os::{
@@ -66,6 +62,7 @@ pub(crate) mod finished_events;
 pub(crate) mod generator;
 #[cfg(target_os = "macos")]
 pub(crate) mod import;
+pub mod import_request;
 mod language;
 #[cfg(any(target_os = "windows", test))]
 mod loopback_route;
@@ -73,22 +70,26 @@ mod markdown;
 pub(crate) mod mcp;
 mod notes;
 mod notes_file;
+pub(crate) mod pause;
 pub mod query;
 pub mod radar;
 mod recording;
 mod recovery;
 mod retention;
+pub mod retranscribe;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod runtime;
 pub(crate) mod seen_calls;
 mod speakers;
 pub(crate) mod sweep;
+pub mod tags;
 mod transcript;
 mod turn;
 mod warning;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod watcher;
 mod write;
+pub(crate) use capture::set_microphone_muted;
 pub use capture::{TrackActivity, microphone_muted, track_activity, track_levels};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use chapters::chapters_file;
@@ -107,12 +108,13 @@ pub use markdown::{
 pub use notes::{MeetingNotes, display_title, notes_in_progress, notes_wanted, spawn_summary};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use notes::{summarize, summarize_file};
+pub use pause::recording_paused;
 pub use radar::playback_muted;
 pub use recording::recording;
 #[cfg(test)]
 pub use retention::audio_expired;
 pub use retention::{expire, expire_audio, list, retention_for};
-pub use speakers::{Label, Labels, SpeakerName, Speakers, Tracks};
+pub use speakers::{Label, Labels, SpeakerName, Speakers, Tracks, VoiceCluster};
 #[cfg(test)]
 pub use speakers::{NameSource, SpeakerId};
 pub use transcript::{TranscriptReader, final_progress};
@@ -224,8 +226,9 @@ pub enum MeetingRequest {
     Toggle,
     /// Regenerate Apple Intelligence notes for a completed meeting.
     Summarize(String),
-    /// Import a local audio file as a meeting (macOS; Labs › Import audio).
-    Import(PathBuf),
+    /// Import a local audio file as a meeting (macOS; Meetings › Import
+    /// audio…, or `hex meetings import`).
+    Import(import_request::ImportRequest),
     /// Delete selected lines from a saved meeting's transcript
     /// (Labs › Delete transcript lines).
     DeleteTranscript {
@@ -284,6 +287,10 @@ pub struct MeetingManifest {
     /// Topic chapters in time order (Labs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<Chapter>,
+    /// The user's own labels, normalized by `tags::normalize`
+    /// (Labs › Meeting tags).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// The chapter boundaries were corrected over the whole transcript.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chapters_refined: bool,
@@ -312,14 +319,28 @@ pub struct MeetingManifest {
     /// Settings › Keep audio); the transcript, notes, and Markdown stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_removed_at_ms: Option<u64>,
+    /// The language Transcribe meetings again last ran this transcript in;
+    /// `None` for the language dictation used when it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_language: Option<String>,
     /// Imported from an audio file rather than recorded: one speaker track,
     /// labelled Speaker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
-    /// The remote speakers this meeting could name; a transcript line's
-    /// `speaker` is an id in this table. Empty unless something named one.
+    /// The remote speakers this meeting could name or separate by voice; a
+    /// transcript line's `speaker` is an id in this table. Empty unless
+    /// something named or clustered one.
     #[serde(default, skip_serializing_if = "Speakers::is_empty")]
     pub speakers: Speakers,
+    /// Version of the local audio-only voice diarizer that clustered this
+    /// meeting's remote speakers (Labs › Speaker diarization); omitted when
+    /// audio diarization did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diarizer_version: Option<u8>,
+    /// Non-fatal warnings recorded during final transcription, such as
+    /// skipped chunks that could not be decoded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl MeetingManifest {
@@ -328,10 +349,12 @@ impl MeetingManifest {
         self.title_source.unwrap_or_else(|| {
             let app = self.app.as_deref();
             let time = transcript::LocalTime::from_ms(self.created_at_ms);
-            // A default from before meeting times followed the language was
-            // named with English's 12-hour clock.
+            // Default titles may have been written under either a 12-hour or
+            // 24-hour clock before or after the OS hour-cycle preference
+            // changed.
             if self.title == titled(app, &time.clock())
                 || self.title == titled(app, &time.twelve_hour_clock())
+                || self.title == titled(app, &time.twenty_four_hour_clock())
             {
                 TitleSource::Default
             } else {
@@ -400,6 +423,11 @@ struct AudioPacket {
     position: u64,
     sample_rate: u32,
     samples: Vec<f32>,
+    /// The first packet of a stream that just opened, reopened, switched
+    /// input, or swapped its tap: the writer pads any real gap before it,
+    /// not only one of a second or more, so a short break at a restart does
+    /// not leave this source's later audio early against the other track.
+    resumed: bool,
 }
 
 #[derive(Default)]
@@ -471,7 +499,6 @@ pub fn record(
     let created_at_ms = now_ms();
     let id = format!("{created_at_ms}-{}", std::process::id());
     let meeting_dir = root()?.join(&id);
-    let _carryover = speakers::CarryoverScope(meeting_dir.clone());
     fs::create_dir_all(&meeting_dir).wrap_err("could not create meeting directory")?;
     set_owner_only(&meeting_dir, true)?;
     let _active = ActiveMeeting::acquire(&meeting_dir)?;
@@ -521,6 +548,7 @@ pub fn record(
         calendar: start.calendar,
         title_source: None,
         chapters: Vec::new(),
+        tags: Vec::new(),
         chapters_refined: false,
         retention_applies: true,
         export_sha256: None,
@@ -528,8 +556,11 @@ pub fn record(
         notes_export_sha256: None,
         notes_export_removed: false,
         audio_removed_at_ms: None,
+        transcript_language: None,
         imported: false,
         speakers: Speakers::default(),
+        diarizer_version: None,
+        warnings: Vec::new(),
     };
     set_title_source(&mut manifest, title_source);
     write_manifest(&meeting_dir, &manifest)?;
@@ -603,6 +634,7 @@ pub fn record(
         }
 
         let started = Instant::now();
+        speakers::kick_diarization_model_if_enabled();
         // Labs › Speaker names: reads who the call app shows speaking, for
         // as long as the recording runs.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -689,12 +721,11 @@ pub fn record(
             updates.as_ref(),
         )?;
 
-        let rolling = rolling.finish();
         match transcribe(
             &meeting_dir,
             &mut manifest,
             &transcription_selection,
-            rolling,
+            Some(rolling),
         ) {
             Ok(()) => manifest.status = MeetingStatus::Complete,
             Err(error) if crate::desktop::process_exit::quitting() => {
@@ -715,7 +746,7 @@ pub fn record(
             Err(error) => {
                 keep_rename(&meeting_dir, &mut manifest);
                 manifest.status = MeetingStatus::Failed;
-                manifest.error = Some(error.to_string());
+                manifest.error = Some(format!("{error:#}"));
                 write_manifest(&meeting_dir, &manifest)?;
                 return Err(error);
             }
@@ -829,13 +860,17 @@ fn persist_meeting_failure(directory: &Path, error: &color_eyre::Report) {
         if manifest.status != MeetingStatus::Complete {
             manifest.status = MeetingStatus::Failed;
             stamp_ended(&mut manifest, now_ms());
-            manifest.error = Some(error.to_string());
+            manifest.error = Some(format!("{error:#}"));
             write_manifest(directory, &manifest)?;
         }
         Ok(())
     })();
     if let Err(persist_error) = result {
-        tracing::error!(%persist_error, %error, "could not persist meeting failure");
+        tracing::error!(
+            %persist_error,
+            error = %format!("{error:#}"),
+            "could not persist meeting failure"
+        );
     }
 }
 
@@ -885,16 +920,9 @@ fn prepare_for_transcription(
 }
 
 fn create_empty_track(path: PathBuf) -> Result<()> {
-    WavWriter::create(
-        &path,
-        WavSpec {
-            channels: 1,
-            sample_rate: SAMPLE_RATE,
-            bits_per_sample: 32,
-            sample_format: SampleFormat::Float,
-        },
-    )?
-    .finalize()?;
+    // The live writer's plain mono float header, so an empty track never
+    // carries a front-left channel mask either.
+    crate::durable::write_private(&path, &audio_writer::header(SAMPLE_RATE, 0))?;
     set_owner_only(&path, false)?;
     Ok(sync_file(&path)?)
 }
@@ -903,36 +931,74 @@ fn transcribe(
     directory: &Path,
     manifest: &mut MeetingManifest,
     selection: &crate::transcription::models::TranscriptionSelection,
-    rolling: Option<transcript::RollingOutcome>,
+    rolling: Option<transcript::Rolling>,
 ) -> Result<()> {
-    let (transcript, entry_words, echo_suppressed) =
-        transcript::transcribe_timed(directory, manifest, selection, rolling)?;
-    manifest.echo_suppressed_utterances = echo_suppressed;
+    let started = Instant::now();
+    let (rolling, live_names) = rolling.and_then(transcript::Rolling::finish).unzip();
+    let drained = Instant::now();
+    let final_transcript = transcript::transcribe_timed(directory, manifest, selection, rolling)?;
+    manifest.echo_suppressed_utterances = final_transcript.echo_suppressed;
+    manifest.warnings = final_transcript.warnings;
     // Labs › Speaker names: the lines and the manifest's table, from what
     // the speaker reader saved beside the recording.
-    let transcript = speakers::name_transcript_timed(directory, manifest, transcript, &entry_words);
+    let transcribed = Instant::now();
+    let transcript = speakers::name_transcript_timed(
+        directory,
+        manifest,
+        final_transcript.entries,
+        &final_transcript.words,
+        live_names,
+    );
+    let named = Instant::now();
     // Transcription takes a while; the headings use a rename made meanwhile.
     keep_rename(directory, manifest);
     publish_transcript_files(directory, manifest, &transcript)?;
+    export_final_markdown(manifest, &transcript);
+    let _ = fs::remove_file(directory.join(FINAL_PENDING_FILE));
+    tracing::info!(
+        meeting = manifest.id,
+        drain_ms = (drained - started).as_millis() as u64,
+        transcript_ms = (transcribed - drained).as_millis() as u64,
+        speakers_ms = (named - transcribed).as_millis() as u64,
+        publish_ms = named.elapsed().as_millis() as u64,
+        "finalized meeting transcript"
+    );
+    Ok(())
+}
 
-    match transcript::export_markdown(
+/// Writes the exported Markdown copy of a newly finished transcript to the
+/// meeting output folder, recording where it went or why it could not.
+fn export_final_markdown(manifest: &mut MeetingManifest, entries: &[TranscriptEntry]) {
+    export_final_markdown_to(
         &crate::app_settings::meeting_output_folder(),
         manifest,
-        &transcript,
+        entries,
+    );
+}
+
+/// [`export_final_markdown`] into `folder`.
+fn export_final_markdown_to(
+    folder: &Path,
+    manifest: &mut MeetingManifest,
+    entries: &[TranscriptEntry],
+) {
+    match transcript::export_markdown(
+        folder,
+        manifest,
+        entries,
         crate::app_settings::meeting_notes_file(),
     ) {
         Ok(path) => {
             tracing::info!(path = %path.display(), "published meeting transcript");
             manifest.export_sha256 = file_sha256(&path);
             manifest.export_path = Some(path);
+            manifest.export_error = None;
         }
         Err(error) => {
-            tracing::warn!(%error, "could not publish meeting Markdown");
-            manifest.export_error = Some(error.to_string());
+            tracing::warn!(error = %format!("{error:#}"), "could not publish meeting Markdown");
+            manifest.export_error = Some(format!("{error:#}"));
         }
     }
-    let _ = fs::remove_file(directory.join(FINAL_PENDING_FILE));
-    Ok(())
 }
 
 /// Replaces `transcript.ndjson` and `transcript.md` atomically: both
@@ -1092,10 +1158,22 @@ fn recovered_status(
     }
 }
 
-/// The local clock time of a timestamp: `2:30 PM` in English, `14:30` in
-/// every other language.
+/// The local clock time of a timestamp, following the OS 12-hour or 24-hour
+/// clock preference (`2:30 PM` or `14:30`).
 pub fn clock(milliseconds: u64) -> String {
     transcript::LocalTime::from_ms(milliseconds).clock()
+}
+
+/// The local 12-hour clock time of a timestamp (`2:30 PM`), for matching
+/// default titles written under a 12-hour clock preference.
+pub fn twelve_hour_clock(milliseconds: u64) -> String {
+    transcript::LocalTime::from_ms(milliseconds).twelve_hour_clock()
+}
+
+/// The local 24-hour clock time of a timestamp (`14:30`), for matching
+/// default titles written under a 24-hour clock preference.
+pub fn twenty_four_hour_clock(milliseconds: u64) -> String {
+    transcript::LocalTime::from_ms(milliseconds).twenty_four_hour_clock()
 }
 
 /// `Today`, `Yesterday`, or a date such as `Thursday, October 15, 2026`.
@@ -1157,34 +1235,6 @@ impl RevealTarget {
     pub fn is_markdown(&self) -> bool {
         matches!(self, Self::Markdown(_))
     }
-}
-
-/// Explorer's argument that selects `path`: `/select,"C:\…\file.md"`.
-///
-/// The path is quoted on its own because Explorer reads the switch only while
-/// the comma is outside the quotes. `Command` would quote the whole argument
-/// once a folder name has a space, which Explorer ignores. Its bytes are kept
-/// as they are: the path is already absolute by the time the Windows caller
-/// passes it, so `GetFullPathNameW` has normalized any forward slashes.
-#[cfg(any(windows, test))]
-fn explorer_select(path: &Path) -> std::ffi::OsString {
-    let mut select = std::ffi::OsString::from("/select,\"");
-    select.push(path.as_os_str());
-    select.push("\"");
-    select
-}
-
-/// Explorer's argument that opens `path` itself: the quoted path alone, with
-/// no select switch, so a folder opens rather than its parent selecting it.
-///
-/// The path is quoted on its own because Explorer splits its command line on
-/// commas, and `Command` quotes only the paths that contain a space.
-#[cfg(any(windows, test))]
-fn explorer_open(path: &Path) -> std::ffi::OsString {
-    let mut open = std::ffi::OsString::from("\"");
-    open.push(path.as_os_str());
-    open.push("\"");
-    open
 }
 
 /// The lowercase hex SHA-256 of a file, `None` when it can't be read.
@@ -1256,7 +1306,7 @@ pub fn transcribe_meeting(id: &str) -> Result<MeetingManifest> {
         }
         Err(error) => {
             manifest.status = MeetingStatus::Failed;
-            manifest.error = Some(error.to_string());
+            manifest.error = Some(format!("{error:#}"));
             write_manifest(&directory, &manifest)?;
             Err(error)
         }

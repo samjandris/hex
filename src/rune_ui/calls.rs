@@ -1,6 +1,6 @@
 //! Calls: Meetings › Settings' Calls row and the sheet it opens. The row
-//! names the answer every call gets and stacks the icons of the apps and
-//! websites with their own; the sheet chooses that answer and lists every
+//! names the answer every call gets and how many apps and websites have
+//! their own; the sheet chooses that answer and lists every
 //! app and website Hex has seen a call in, plus any with a saved answer,
 //! newest first, each with its own menu.
 //!
@@ -27,9 +27,6 @@ const ICON: f32 = 20.0;
 const ANSWER_MIN_WIDTH: f32 = 116.0;
 /// How dim an answer that follows the default reads.
 const FOLLOWING: f32 = 0.55;
-/// The Calls row's icons before the rest become "+N".
-const STACKED: usize = 4;
-const STACK_ICON: f32 = 18.0;
 /// Seconds between reads of the seen list while it shows.
 const RELOAD_EVERY: f64 = 5.0;
 
@@ -217,9 +214,9 @@ fn day_label(date: LocalDate, today: LocalDate) -> String {
     }
 }
 
-/// Meetings › Settings' Calls row: the default's name, the icons of the
-/// apps and websites that answer otherwise, and a chevron. Pressed
-/// anywhere, it opens the sheet.
+/// Meetings › Settings' Calls row: the default's name and a chevron, with
+/// the apps and websites that answer otherwise named in its description.
+/// Pressed anywhere, it opens the sheet.
 pub(super) fn settings_row(ui: &Ui, p: Paint) -> El {
     let meetings = &ui.settings.meetings;
     let default = tr(meetings.default_policy.label());
@@ -227,67 +224,47 @@ pub(super) fn settings_row(ui: &Ui, p: Paint) -> El {
         .into_iter()
         .filter(|call| meetings.has_own_answer(&call.key))
         .collect();
-    let description = match own.as_slice() {
-        [] => default.to_owned(),
-        [call] => format!(
-            "{default} · {}",
-            tr_named(
-                "{name}: {answer}",
-                &[
-                    ("name", tr(&call.label)),
-                    ("answer", tr(meetings.policy_for(&call.key).label())),
-                ],
-            )
-        ),
-        own => format!(
-            "{default} · {}",
-            tr_fill(
-                "{} apps and websites answer differently",
-                &own.len().to_string()
-            )
-        ),
+    let answer = |call: &CallRow| {
+        tr_named(
+            "{name}: {answer}",
+            &[
+                ("name", tr(&call.label)),
+                ("answer", tr(meetings.policy_for(&call.key).label())),
+            ],
+        )
     };
-    let c = &p.k.c;
-    let ring = STACK_ICON + 3.0;
-    let stack = row()
-        .key("stack")
-        .center_y()
-        .a11y_hidden()
-        .children(own.iter().take(STACKED).enumerate().map(|(index, call)| {
-            el().key(format!("own{index}"))
-                .size(ring, ring)
-                .ml(if index == 0 { 0.0 } else { -6.0 })
-                .radius(ring / 2.0)
-                .fill(c.bg_base)
-                .center()
-                .child(row_icon(ui, p, call, STACK_ICON))
-        }))
-        .children((own.len() > STACKED).then(|| {
-            text(format!("+{}", own.len() - STACKED))
-                .key("more")
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .ml(4.0)
-        }));
-    let control = row()
-        .key("calls-controls")
-        .gap(6.0)
-        .center_y()
-        .child(stack)
-        .child(super::controls::value_button(
-            p,
-            "calls-control",
-            tr("Calls"),
-            default,
-            &rune_theme_opencode::icons::CHEVRON_RIGHT,
-            open,
-        ));
+    let description = match own.as_slice() {
+        [] => None,
+        [call] => Some(answer(call)),
+        [first, second] => Some(format!("{} · {}", answer(first), answer(second))),
+        own => {
+            let total = tr_fill(
+                "{} apps and websites answer differently",
+                &own.len().to_string(),
+            );
+            let automatic = own
+                .iter()
+                .find(|call| meetings.policy_for(&call.key) == MeetingPolicy::AlwaysRecord);
+            Some(match automatic {
+                Some(call) => format!("{} · {total}", answer(call)),
+                None => total,
+            })
+        }
+    };
+    let control = super::controls::value_button(
+        p,
+        "calls-control",
+        tr("Calls"),
+        default,
+        &rune_theme_opencode::icons::CHEVRON_RIGHT,
+        open,
+    );
     icon_row(
         p,
         "calls",
         &icons::CALL,
         tr("Calls"),
-        Some(&description),
+        description.as_deref(),
         control,
     )
     .on_press(open)
@@ -421,7 +398,7 @@ fn call_row(
             text(when)
                 .key("when-text")
                 .font(p.k.ty.small)
-                .color(p.faint())
+                .color(p.muted())
                 .mr(4.0)
         }))
         .child(

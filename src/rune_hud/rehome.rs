@@ -119,6 +119,28 @@ impl Rehome {
         self.settle();
     }
 
+    /// A dictation started: it gets a fresh budget even when the HUD never
+    /// hid. A panel stranded on another Space draws no frames, so the hide
+    /// that would reset the budget can wait until the user goes back to that
+    /// Space, and every dictation until then got no re-home (#2875, #3690).
+    pub(crate) fn started(&mut self) {
+        self.settle();
+    }
+
+    /// Whether this stranding used every attempt without the panel being seen
+    /// on the active Space.
+    #[cfg(test)]
+    fn spent(&self) -> bool {
+        self.sent.is_none() && self.failed >= MAX_REPAIRS
+    }
+
+    /// Whether a later tick has found at least one re-home of this stranding
+    /// did not take. A HUD whose dictation already ended need not wait out
+    /// the rest of the budget before hiding (#4158).
+    pub(crate) fn any_failed(&self) -> bool {
+        self.failed > 0
+    }
+
     fn stranded(&mut self, now: Instant) -> Decision {
         let Some(sent) = self.sent else {
             if self.failed > 0 {
@@ -153,6 +175,20 @@ impl Rehome {
         self.failed = 0;
         self.sent = None;
     }
+}
+
+/// Whether a shown HUD stuck on another Space should be hidden there: its
+/// dictation is over (not `recording`), a re-home was already found not to
+/// have taken (`any_failed`), and no hide is on its way. A recording's HUD
+/// keeps its attempts so they can still land; a finished one is hidden at
+/// once rather than after the whole budget (#3690, #4158).
+pub(crate) fn should_hide_stranded(
+    hiding: bool,
+    located: Located,
+    any_failed: bool,
+    recording: bool,
+) -> bool {
+    !hiding && located == Located::Elsewhere && any_failed && !recording
 }
 
 /// How long an attempt sent after `failed` failures gets before it is judged:
@@ -315,6 +351,53 @@ mod tests {
             Repair::Rehome,
             "a new show gets its own attempts"
         );
+    }
+
+    #[test]
+    fn each_dictation_starts_a_fresh_budget_without_a_hide() {
+        let start = Instant::now();
+        let mut rehome = Rehome::default();
+        assert!(!rehome.spent());
+        let spent = exhaust(&mut rehome, start);
+        assert!(rehome.spent());
+        assert_eq!(repair(&mut rehome, spent, Located::Elsewhere), Repair::None);
+        rehome.started();
+        assert!(!rehome.spent());
+        assert_eq!(
+            repair(&mut rehome, spent, Located::Elsewhere),
+            Repair::Rehome,
+            "the next dictation re-homes the still-shown panel again"
+        );
+    }
+
+    #[test]
+    fn a_finished_dictations_stranded_hud_hides_after_its_first_failed_try() {
+        let start = Instant::now();
+        let mut rehome = Rehome::default();
+        let hide = |rehome: &Rehome, recording| {
+            should_hide_stranded(false, Located::Elsewhere, rehome.any_failed(), recording)
+        };
+        assert_eq!(
+            repair(&mut rehome, start, Located::Elsewhere),
+            Repair::Rehome
+        );
+        // The first attempt has not been judged yet: it may still land.
+        assert!(!rehome.any_failed());
+        assert!(!hide(&rehome, false));
+        rehome.decide(start + REPAIR_SPACING, Located::Elsewhere);
+        assert!(rehome.any_failed());
+        assert!(!rehome.spent(), "well before the budget is spent");
+        // A discarded or finished dictation no longer waits out the budget.
+        assert!(hide(&rehome, false));
+        // A recording keeps its attempts so they can still land.
+        assert!(!hide(&rehome, true));
+        // Only a panel visibly elsewhere, and only once.
+        assert!(!should_hide_stranded(false, Located::Active, true, false));
+        assert!(!should_hide_stranded(false, Located::Hidden, true, false));
+        assert!(!should_hide_stranded(true, Located::Elsewhere, true, false));
+        // A new dictation starts over.
+        rehome.started();
+        assert!(!hide(&rehome, false));
     }
 
     #[test]

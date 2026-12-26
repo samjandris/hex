@@ -32,7 +32,8 @@ pub struct LocalTranscriber {
     gpu: Option<transcribe_cpp::Device>,
     /// The device setting it loaded for.
     preference: TranscriptionDevice,
-    /// A warm run of [`PREWARM_SAMPLES`] once loaded, in milliseconds.
+    /// A warm run of [`PREWARM_SAMPLES`] once loaded, in milliseconds;
+    /// zero on the CPU unless Auto timed it against an integrated GPU.
     warm_ms: u128,
     /// It loaded on the CPU because the GPU ran out of memory, as it does
     /// when another copy of a model already fills it (#1170).
@@ -51,11 +52,33 @@ const PREWARM_SAMPLES: usize = 24_000;
 /// missed streaming deadlines ran a 35 s clip at about 0.4× real time.
 const SLOW_WARM_MS: u128 = 300;
 
+/// 8 s of silence: what Auto times the GPU and the CPU on before it picks the
+/// CPU. On a 1.5 s run a GPU's fixed cost per run can outweigh the work, so a
+/// GPU that ran real dictation 2.5× faster lost by 12 ms and was remembered as
+/// slow (#3503); a dictation-length run times the work itself.
+const COMPARE_SAMPLES: usize = 8 * 16_000;
+
 /// Settings › Speech engine (`transcription_device`), for every later load.
 static DEVICE: AtomicU8 = AtomicU8::new(0);
 
+/// Whether [`set_device`] ran in this process; a command that never loaded
+/// settings reads the saved choice instead ([`chosen_device`]).
+static DEVICE_SET: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn set_device(device: TranscriptionDevice) {
     DEVICE.store(device as u8, Ordering::Relaxed);
+    DEVICE_SET.store(true, Ordering::Relaxed);
+}
+
+/// Settings › Speech engine as this process applied it, or as saved when it
+/// never loaded settings (`hex model import`), so a gate that depends on it
+/// reads the person's choice. A test starts from Auto.
+pub(crate) fn chosen_device() -> TranscriptionDevice {
+    if DEVICE_SET.load(Ordering::Relaxed) || cfg!(test) {
+        device()
+    } else {
+        crate::app_settings::AppSettings::saved_transcription_device()
+    }
 }
 
 pub(crate) fn device() -> TranscriptionDevice {
@@ -87,7 +110,8 @@ static CPU_CHOSEN: AtomicBool = AtomicBool::new(false);
 /// Registers transcribe.cpp's backends once per process and returns the
 /// backend models load on: every GPU (`Auto`), or only the CPU when Speech
 /// engine is CPU, so no GPU driver loads (#1253), or on Windows after this
-/// build's launches crashed twice while ggml started a GPU (#662). A GPU
+/// build's launches crashed twice while ggml started a GPU (#662), or when
+/// Windows' Vulkan loader lists no GPU (#4173). A GPU
 /// driver crash can't be caught, so a marker file spans that work.
 pub fn init_backends() -> Result<Backend> {
     static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
@@ -119,14 +143,25 @@ pub fn init_backends() -> Result<Backend> {
         return Ok(*BACKEND.get_or_init(|| Backend::Cpu));
     }
     let init = || {
+        // A Vulkan loader that lists no GPU would spin ggml's device
+        // enumeration forever (#4173); asked inside the marker's scope, so
+        // a driver that crashes while answering counts as a GPU crash. A
+        // loader too old for ggml already keeps ggml off Vulkan.
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if !crate::windows::vulkan::missing() && !crate::windows::vulkan::lists_a_gpu() {
+            return Ok(false);
+        }
         transcribe_cpp::init_backends_default()?;
         // Enumerating the devices makes sure every backend started now.
         drop(transcribe_cpp::devices());
-        Ok::<_, transcribe_cpp::Error>(())
+        Ok::<_, transcribe_cpp::Error>(true)
     };
     #[cfg(target_os = "windows")]
     let init = || gpu_guard::guarded(init);
-    init().wrap_err("could not initialize transcription backends")?;
+    if !init().wrap_err("could not initialize transcription backends")? {
+        cpu_only()?;
+        return Ok(*BACKEND.get_or_init(|| Backend::Cpu));
+    }
     Ok(*BACKEND.get_or_init(|| Backend::Auto))
 }
 
@@ -522,7 +557,8 @@ impl LocalTranscriber {
             variant,
             "loaded local transcription model"
         );
-        let session = OfflineGgufSession::new(model)?;
+        let mut session = OfflineGgufSession::new(model)?;
+        session.limit_auto_languages(&definition, &selection.language);
         let mut transcriber = Self {
             session,
             selection: selection.clone(),
@@ -559,12 +595,23 @@ impl LocalTranscriber {
             .session
             .probe_stream(&transcriber.options, &path);
         check_canceled(canceled)?;
-        // Warm now, so this times the device rather than its first run's
-        // shader compiles.
-        let started = Instant::now();
-        transcriber.warm_on_silence()?;
-        transcriber.warm_ms = started.elapsed().as_millis();
+        // Only a GPU's time is read (to spot a slow integrated GPU); a CPU
+        // load skips the second run, which delayed the first dictation after
+        // an idle unload (#4238). Auto times its CPU candidate itself.
+        if transcriber.gpu.is_none() {
+            return Ok(transcriber);
+        }
+        transcriber.time_warm()?;
         Ok(transcriber)
+    }
+
+    /// Times a second [`PREWARM_SAMPLES`] run into `warm_ms`, after the
+    /// first run's shader compiles, so it times the device itself.
+    fn time_warm(&mut self) -> Result<()> {
+        let started = Instant::now();
+        self.warm_on_silence()?;
+        self.warm_ms = started.elapsed().as_millis();
+        Ok(())
     }
 
     /// Runs [`PREWARM_SAMPLES`] of silence through the model, without the
@@ -573,9 +620,14 @@ impl LocalTranscriber {
     /// that still runs to that cap ran the whole graph on the device, so
     /// that is a warm model, not a failed device.
     fn warm_on_silence(&mut self) -> Result<()> {
+        self.warm_on_silence_for(PREWARM_SAMPLES)
+    }
+
+    /// [`Self::warm_on_silence`] with `samples` of silence.
+    fn warm_on_silence_for(&mut self, samples: usize) -> Result<()> {
         let run = |this: &mut Self| {
             this.session
-                .warm(&vec![0.0; PREWARM_SAMPLES], &this.options)
+                .warm(&vec![0.0; samples], &this.options)
                 .map(drop)
                 .wrap_err("transcription failed")
         };
@@ -663,13 +715,26 @@ impl LocalTranscriber {
     }
 
     /// Brings an idle model's weights back before audio arrives, as loading
-    /// does; a model that ran recently is already warm.
+    /// does; a model that ran recently is already warm. On a discrete GPU
+    /// "recently" is a few seconds, since the GPU itself may have suspended;
+    /// a recording re-sends its prewarm every few seconds, so a long one
+    /// keeps that GPU awake until release (#4045).
     pub(crate) fn prewarm(&mut self) -> Result<()> {
-        if self.session.ran_recently() {
+        let discrete_gpu = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| matches!(gpu.device_type, transcribe_cpp::DeviceType::Gpu));
+        if self.session.ran_recently(discrete_gpu) {
             return Ok(());
         }
+        let started = Instant::now();
         self.warm_on_silence()
-            .wrap_err("could not prewarm transcription model")
+            .wrap_err("could not prewarm transcription model")?;
+        tracing::info!(
+            prewarm_ms = started.elapsed().as_millis(),
+            "prewarmed idle local transcription model"
+        );
+        Ok(())
     }
 
     /// Transcribes a complete 16 kHz clip, padded as a dictation's clip is:
@@ -746,6 +811,20 @@ impl LocalTranscriber {
         self.timed(&samples)
     }
 
+    /// [`Self::transcribe_segments`] in `language` for this run only, on the
+    /// weights already loaded (Labs › Transcribe meetings again).
+    pub(crate) fn transcribe_segments_in(
+        &mut self,
+        samples: Vec<f32>,
+        language: &str,
+    ) -> Result<crate::transcription::transcript::Transcript> {
+        let hint = crate::transcription::models::language_hint(self.selection.model, language);
+        let saved = std::mem::replace(&mut self.options.language, hint);
+        let result = self.transcribe_segments(samples);
+        self.options.language = saved;
+        result
+    }
+
     /// Text, segments, and words, in chunks the model takes whole.
     fn timed(&mut self, samples: &[f32]) -> Result<crate::transcription::transcript::Transcript> {
         match self.timed_here(samples) {
@@ -771,13 +850,15 @@ impl LocalTranscriber {
     /// then the GPU is remembered as slow, so later loads go straight to the
     /// CPU (#484).
     fn or_faster_cpu(self, canceled: &AtomicBool) -> Self {
-        let cpu = match Self::load_on(
+        let mut cpu = match Self::load_on(
             &self.selection,
             Backend::Cpu,
             None,
             self.preference,
             canceled,
-        ) {
+        )
+        .and_then(|mut cpu| cpu.time_warm().map(|()| cpu))
+        {
             Ok(cpu) => cpu,
             Err(error) => {
                 tracing::warn!(
@@ -792,19 +873,63 @@ impl LocalTranscriber {
             cpu_ms = cpu.warm_ms,
             "timed a warm 1.5 s run on the integrated GPU and the CPU"
         );
-        if cpu.warm_ms >= self.warm_ms {
-            return self;
+        let mut gpu = self;
+        if check_canceled(canceled).is_err() {
+            return gpu;
         }
-        if let Some(gpu) = &self.gpu {
+        let gpu_ms = match gpu.time_silence(COMPARE_SAMPLES) {
+            Ok(ms) => ms,
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not time a longer run on the GPU; keeping it"
+                );
+                return gpu;
+            }
+        };
+        // The GPU failed during that run and this model reloaded on the CPU.
+        if gpu.gpu.is_none() {
+            return gpu;
+        }
+        if check_canceled(canceled).is_err() {
+            return gpu;
+        }
+        let cpu_ms = match cpu.time_silence(COMPARE_SAMPLES) {
+            Ok(ms) => ms,
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not time a longer run on the CPU; keeping the GPU"
+                );
+                return gpu;
+            }
+        };
+        tracing::info!(
+            gpu_ms,
+            cpu_ms,
+            "timed a warm 8 s run on the integrated GPU and the CPU"
+        );
+        if cpu_ms >= gpu_ms {
+            return gpu;
+        }
+        if let Some(device) = &gpu.gpu {
             gpu_health::record_slow(
-                gpu,
-                &format!(
-                    "a warm 1.5 s run took {} ms on the GPU and {} ms on the CPU",
-                    self.warm_ms, cpu.warm_ms
-                ),
+                device,
+                &format!("a warm 8 s run took {gpu_ms} ms on the GPU and {cpu_ms} ms on the CPU"),
             );
         }
         cpu
+    }
+
+    /// Times `samples` of silence through the warm model, in milliseconds,
+    /// capped at the longest clip the model takes in one run.
+    fn time_silence(&mut self, samples: usize) -> Result<u128> {
+        let samples = self
+            .max_audio_samples
+            .map_or(samples, |max| samples.min(max));
+        let started = Instant::now();
+        self.warm_on_silence_for(samples)?;
+        Ok(started.elapsed().as_millis())
     }
 
     /// Whether `error` came from the GPU this model runs on failing.
@@ -901,6 +1026,15 @@ impl LocalTranscriber {
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
+        self.transcribe_with_language(samples)
+            .map(|heard| heard.text)
+    }
+
+    /// [`Self::transcribe`] with the language the model reported hearing.
+    pub fn transcribe_with_language(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<crate::transcription::Heard> {
         let run = |this: &mut Self| {
             this.session
                 .transcribe_chunked(samples, &this.options, this.max_audio_samples)
@@ -1316,6 +1450,18 @@ impl ModelSwap {
                 tracing::warn!(%error, "could not replace the transcription model");
             }
         }
+    }
+
+    /// Cancels any active load, drops a ready or waiting model, and returns to
+    /// the currently loaded model. A loading swap stays tracked until its
+    /// worker thread is drained by poll so a later load never overlaps it.
+    pub(crate) fn cancel(&mut self) {
+        if let SwapState::Loading { cancel, queued, .. } = &mut self.state {
+            cancel.store(true, Ordering::Release);
+            *queued = None;
+            return;
+        }
+        self.state = SwapState::Idle;
     }
 }
 

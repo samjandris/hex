@@ -58,6 +58,20 @@ extension FullKeyboardView {
         setNeedsLayout()
     }
 
+    /// Settings › Labs › Numbers on row 1: an iPhone's top-row letters carry 1 to 0
+    /// (`KeyboardFlicks.onPhone`), which the layout's keys hold, so it is built again. No row
+    /// changes height, so the host is asked for nothing.
+    func syncRowOneNumbers() {
+        let on = FullKeyboardSettings().rowOneNumbers
+        guard KeyboardFlicks.onPhone != on else { return }
+        plane.cancelAllTouches()
+        dismissStyleMenu()
+        KeyboardFlicks.onPhone = on
+        engine.rebuildLayout(cause: "row_one_numbers")
+        plane.setNeedsDisplay()
+        setNeedsLayout()
+    }
+
     /// Settings › Labs › Comma and period keys: a comma and a period join the space bar
     /// on an iPhone's letters page in a text field. No row changes height, so the host is asked
     /// for nothing.
@@ -68,6 +82,29 @@ extension FullKeyboardView {
         dismissStyleMenu()
         engine.commaPeriodKeys = on
         setNeedsLayout()
+    }
+
+    /// Settings › Labs › No comma key: the comma goes and the period stays, on the keys beside
+    /// space and on the 123 and #+= pages.
+    func syncNoCommaKey() {
+        let on = FullKeyboardSettings().noCommaKey
+        guard engine.noCommaKey != on else { return }
+        plane.cancelAllTouches()
+        dismissStyleMenu()
+        engine.noCommaKey = on
+        setNeedsLayout()
+    }
+
+    /// Settings › Labs › Smart context autocorrect: while its switch is on, on an iPhone that
+    /// runs it, the keys read the neural typing model (which answers only once the keyboard
+    /// has loaded it: `KeyboardNeuralLM`). Off, they type as they always did and the model
+    /// is let go.
+    func syncSmartContext(_ settings: FullKeyboardSettings) {
+        let model: KeyboardNeuralLM? = settings.smartContextAutocorrect && TypingLMHardwareGate.isEligible() ? .shared : nil
+        guard engine.autocorrect.typingLM !== model else { return }
+        engine.autocorrect.typingLM = model
+        if model == nil { KeyboardNeuralLM.shared.unload() }
+        engine.refreshSuggestions()
     }
 
     func syncEmojiShortcodes() {
@@ -96,12 +133,18 @@ extension FullKeyboardView {
             if engine.adaptiveTouch !== adaptive {
                 engine.adaptiveTouch = adaptive
             }
+            engine.adaptiveHitTest = kbSettings.adaptiveTouchHitTest
+            syncSmartContext(kbSettings)
+            // VoiceOver reads each letter back as it goes in; a word that rewrites itself would garble it.
+            engine.setLiveWords(kbSettings.liveWords && !UIAccessibility.isVoiceOverRunning)
             engine.korean.isEnabled = kbSettings.koreanKeyboard
             engine.showsKeyPopups = kbSettings.keyPopups
             StripMotion.animatesSuggestions = kbSettings.animateSuggestions
             engine.autoCapitalizes = kbSettings.autoCapitalization
             engine.deletesSwipedWordsLetterByLetter = kbSettings.deletesSwipedWordsLetterByLetter
             engine.quickAccentsEnabled = kbSettings.quickAccents
+            engine.periodPunctuation = kbSettings.periodPunctuation
+            engine.holdSpaceDictates = kbSettings.holdSpaceDictates
             syncEmojiShortcodes()
             let selectionEnabled = kbSettings.twoThumbSelection
             engine.trackpadSelectionState.enabled = selectionEnabled
@@ -135,6 +178,9 @@ extension FullKeyboardView {
             syncJoinsUnfoldedKeyboard()
             syncDvorakPunctuation()
             syncCommaPeriodKeys()
+            syncNoCommaKey()
+            syncRowOneNumbers()
+            syncBarTools()
             refreshEmojiKey()
             let wantsAutocorrect = kbSettings.autocorrect
             if engine.autocorrect.isEnabled != wantsAutocorrect {
@@ -154,6 +200,7 @@ extension FullKeyboardView {
         }
         syncSpatialAutocorrect()
         syncSwipeTyping()
+        syncClipboardHistory()
         if appearanceNeedsRefresh { applyAppearance() }
         if stripNeedsRefresh { refreshStrip() }
     }
@@ -171,10 +218,15 @@ extension FullKeyboardView {
     }
 
     func syncSpatialAutocorrect() {
+        engine.performBatchUpdates { syncSpatialAutocorrectModels() }
+    }
+
+    private func syncSpatialAutocorrectModels() {
         let settings = FullKeyboardSettings()
         let words = settings.typingModel(for: engine.language)
         if engine.letterOdds !== words {
             engine.letterOdds = words
+            engine.refreshSuggestions()
         }
         let model = settings.spatialAutocorrect ? words : nil
         if engine.autocorrect.decoder?.model !== model {

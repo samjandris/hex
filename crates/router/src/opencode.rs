@@ -1014,16 +1014,20 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
     } else if agent_host().is_some() && configured_agent_opencode().is_some() {
         vec![serde_json::json!({
             "uri": file_uri(&directory.join(&bundle.contact_sheet)),
-            "name": "contact-sheet.png",
+            "name": bundle.contact_sheet,
+            "mime": bundle.contact_sheet_mime(),
             "description": "Hex contact sheet: the capture's keyframes in order",
         })]
     } else {
         inline_contact_sheet(&directory, &bundle)
     };
     let attached = if files.is_empty() {
-        "No images."
+        "No images.".to_owned()
     } else {
-        "Attached: the contact sheet (every keyframe in order). Full-size keyframes are in frames/ and frames-full/ in that folder if you need a closer look."
+        format!(
+            "Attached: {} (every keyframe in order). Keyframes are in frames/ in that folder if you need a closer look.",
+            bundle.contact_sheet
+        )
     };
     let availability = if agent_host().is_some() && configured_agent_opencode().is_none() {
         " Folder files are copied in the background and may not have arrived yet; the attached image is ready now."
@@ -1041,6 +1045,7 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
     } else {
         directory.display().to_string()
     };
+    let summary = header_folder_as(&summary, &directory.display().to_string(), &recorded);
     let text = format!(
         "{}\n\n{attached}{availability}\nRecorded at {}.\nThis capture is {} ms long.",
         summary.trim_end(),
@@ -1060,6 +1065,24 @@ pub fn send_bundle(bundle_dir: &Path, session: &str) -> Result<Posted> {
         });
     }
     Ok(posted)
+}
+
+/// `summary` with its `[hex-annotate … · <folder>]` header naming `seen` instead of `host`,
+/// so an agent reads the same openable folder in the header and the "Recorded at" line. A
+/// summary whose first line isn't that header passes through unchanged.
+pub fn header_folder_as(summary: &str, host: &str, seen: &str) -> String {
+    if host == seen {
+        return summary.to_owned();
+    }
+    let (first, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+    let tail = format!(" · {host}]");
+    match first.strip_suffix(tail.as_str()) {
+        Some(head) if head.starts_with("[hex-annotate ") => {
+            let newline = if summary.contains('\n') { "\n" } else { "" };
+            format!("{head} · {seen}]{newline}{rest}")
+        }
+        _ => summary.to_owned(),
+    }
 }
 
 /// A `file://` URL for an absolute path, percent-encoding everything but unreserved
@@ -1093,21 +1116,40 @@ fn file_uri(path: &Path) -> String {
 const MAX_INLINE_BYTES: usize = 12 << 20;
 
 /// The contact sheet as a `data:` URL, so an OpenCode server on another machine gets the
-/// picture without the bundle's folder. Unreadable or oversized, it is left out.
+/// picture without the bundle's folder. A WebP sheet goes as PNG when the host can convert it
+/// and the PNG fits: some model servers (LM Studio) refuse WebP images. Unreadable or
+/// oversized, it is left out.
 fn inline_contact_sheet(directory: &Path, bundle: &ScrawlBundle) -> Vec<serde_json::Value> {
-    if bundle.contact_sheet.is_empty() {
+    let Some(mime) = bundle.contact_sheet_mime() else {
         return Vec::new();
-    }
+    };
     let Ok(bytes) = fs::read(directory.join(&bundle.contact_sheet)) else {
         return Vec::new();
     };
-    let encoded = base64(&bytes);
+    let png = (mime == "image/webp")
+        .then_some(crate::env::get().as_png)
+        .flatten()
+        .and_then(|as_png| as_png(&bytes).ok())
+        .map(|png| base64(&png))
+        .filter(|encoded| encoded.len() <= MAX_INLINE_BYTES);
+    let (name, mime, encoded) = match png {
+        Some(encoded) => (
+            Path::new(&bundle.contact_sheet)
+                .with_extension("png")
+                .to_string_lossy()
+                .into_owned(),
+            "image/png",
+            encoded,
+        ),
+        None => (bundle.contact_sheet.clone(), mime, base64(&bytes)),
+    };
     if encoded.len() > MAX_INLINE_BYTES {
         return Vec::new();
     }
     vec![serde_json::json!({
-        "uri": format!("data:image/png;base64,{encoded}"),
-        "name": "contact-sheet.png",
+        "uri": format!("data:{mime};base64,{encoded}"),
+        "name": name,
+        "mime": mime,
         "description": "Hex contact sheet: the capture's keyframes in order",
     })]
 }
@@ -1683,6 +1725,20 @@ mod host_transport {
 
     type Seen = Vec<(String, String, Option<Vec<u8>>)>;
 
+    #[test]
+    fn header_folder_is_renamed_only_in_the_header() {
+        let host = r"C:\Users\u\captures\a.hexannotation";
+        let seen = "/mnt/c/Users/u/captures/a.hexannotation";
+        let summary = format!("[hex-annotate 0:09 · App · {host}]\n- #1 (0:01) “see {host}”\n");
+        assert_eq!(
+            header_folder_as(&summary, host, seen),
+            format!("[hex-annotate 0:09 · App · {seen}]\n- #1 (0:01) “see {host}”\n")
+        );
+        assert_eq!(header_folder_as(&summary, host, host), summary);
+        let other = format!("Some notes · {host}]\n");
+        assert_eq!(header_folder_as(&other, host, seen), other);
+    }
+
     /// The real host's summary header names the capture folder on this machine.
     fn summary_with_windows_path(_bundle: &ScrawlBundle, directory: &Path) -> String {
         format!("[hex-annotate · captured · {}]", directory.display())
@@ -1854,21 +1910,59 @@ mod host_transport {
             let text = sent["text"].as_str().unwrap();
             let expected = mapped.unwrap_or(&canonical);
             assert!(text.contains(expected), "{text}");
+            assert!(
+                text.starts_with(&format!("[hex-annotate · captured · {expected}]")),
+                "the summary header names the folder as the server sees it: {text}"
+            );
             if mapped.is_some() {
-                assert!(
-                    text.contains(&canonical),
-                    "the summary header keeps the Windows path: {text}"
-                );
+                assert!(!text.contains(&canonical), "{text}");
             }
         }
         std::fs::write(bundle.join("contact-sheet.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         let mut with_sheet: ScrawlBundle =
             serde_json::from_slice(&std::fs::read(bundle.join("scrawl.json")).unwrap()).unwrap();
-        with_sheet.contact_sheet = "contact-sheet.png".into();
+        for (name, mime) in [
+            ("contact-sheet.png", "image/png"),
+            ("contact-sheet.webp", "image/webp"),
+        ] {
+            std::fs::write(bundle.join(name), b"image fixture").unwrap();
+            with_sheet.contact_sheet = name.into();
+            let files = inline_contact_sheet(&bundle, &with_sheet);
+            assert_eq!(files[0]["name"], name);
+            assert_eq!(files[0]["mime"], mime);
+            assert!(
+                files[0]["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("data:{mime};base64,"))
+            );
+        }
+        fn converts(_: &[u8]) -> anyhow::Result<Vec<u8>> {
+            Ok(b"\x89PNG\r\n\x1a\n".to_vec())
+        }
+        fn refuses(_: &[u8]) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("not WebP")
+        }
+        // A host that converts sheets sends a WebP sheet as PNG (LM Studio refuses WebP).
+        let _entered = env::enter(Arc::new(Env {
+            as_png: Some(converts),
+            ..Default::default()
+        }));
         let files = inline_contact_sheet(&bundle, &with_sheet);
+        assert_eq!(files[0]["name"], "contact-sheet.png");
+        assert_eq!(files[0]["mime"], "image/png");
         assert_eq!(
-            files[0]["description"],
-            "Hex contact sheet: the capture's keyframes in order"
+            files[0]["uri"],
+            format!("data:image/png;base64,{}", base64(b"\x89PNG\r\n\x1a\n"))
+        );
+        // A sheet the host can't convert still goes, as WebP.
+        let _entered = env::enter(Arc::new(Env {
+            as_png: Some(refuses),
+            ..Default::default()
+        }));
+        assert_eq!(
+            inline_contact_sheet(&bundle, &with_sheet)[0]["mime"],
+            "image/webp"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

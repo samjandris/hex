@@ -6,13 +6,14 @@
 //! same JSON; Reset restores the prototype's values. Developer copy is
 //! English.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, row, text};
 
 use super::Ui;
 use super::controls::{
-    ButtonKind, DESCRIPTION, Paint, bare_page, button, card, segmented, setting_row, toggle_row,
+    ButtonKind, DESCRIPTION, Paint, bare_page, button, card, section, segmented, setting_row,
+    toggle_row,
 };
-use super::lists::{group_label, slider};
+use super::lists::inline_slider;
 use super::platform::{HudDemo, HudLab, PlatformRequest};
 use crate::desktop::i18n::tr;
 use crate::rune_hud::dot_scope::{self, KNOBS, Placement, Processing, Tuning};
@@ -152,7 +153,8 @@ fn dot_scope_choices(p: Paint, ui: &Ui, tuning: &Tuning) -> El {
             Some("How the HUD shows it is working. Done always clears from the middle out"),
             segmented(
                 p,
-                "segments",
+                "dot-processing-control",
+                "Processing",
                 &Processing::ALL.map(Processing::label),
                 processing,
                 |ui, index| tune(ui, |tuning| tuning.processing = Processing::ALL[index]),
@@ -165,7 +167,8 @@ fn dot_scope_choices(p: Paint, ui: &Ui, tuning: &Tuning) -> El {
             Some(tuning.placement.label()),
             segmented(
                 p,
-                "segments",
+                "dot-placement-control",
+                "Placement",
                 &["Below", "Menu bar", "Notch"],
                 placement,
                 |ui, index| tune(ui, |tuning| tuning.placement = Placement::ALL[index]),
@@ -191,20 +194,15 @@ fn dot_scope_choices(p: Paint, ui: &Ui, tuning: &Tuning) -> El {
     card(p, "dot-scope-choices", rows)
 }
 
-fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> El {
-    let mut sliders = col().key("dot-scope-sliders").gap(16.0);
+fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> Vec<El> {
+    let mut sections = Vec::new();
     for (index, (group, keys)) in DOT_SCOPE_GROUPS.into_iter().enumerate() {
-        sliders = sliders.child(group_label(
-            p,
-            &format!("dot-scope-group{index}"),
-            group,
-            index == 0,
-        ));
+        let mut rows = Vec::new();
         for key in keys {
             let Some(knob) = KNOBS.iter().find(|knob| knob.key == *key).copied() else {
                 continue;
             };
-            sliders = sliders.child(slider(
+            let control = inline_slider(
                 p,
                 knob.key,
                 knob.label,
@@ -212,10 +210,18 @@ fn dot_scope_sliders(p: Paint, tuning: &Tuning) -> El {
                 knob.display(tuning),
                 SLIDER_WIDTH,
                 move |ui, value, _| tune(ui, |tuning| knob.set_fraction(tuning, value)),
+            );
+            rows.push(setting_row(
+                p,
+                &format!("{}-row", knob.key),
+                knob.label,
+                None,
+                control,
             ));
         }
+        sections.push(section(p, &format!("dot-scope-group{index}"), group, rows));
     }
-    sliders
+    sections
 }
 
 pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
@@ -233,6 +239,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
         .child(segmented(
             p,
             "hud-demo",
+            "HUD state",
             &[tr("Recording"), tr("Transcribing"), tr("Processing")],
             demo_index,
             |ui, index| {
@@ -255,7 +262,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
         .child(demo)
         .child(note)
         .child(dot_scope_choices(p, ui, &lab.tuning))
-        .child(dot_scope_sliders(p, &lab.tuning));
+        .children(dot_scope_sliders(p, &lab.tuning));
     (
         dot_scope_actions(p, ui),
         super::scroll_body(p.k, "hud-lab-scroll", content),

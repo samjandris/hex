@@ -1,8 +1,13 @@
-//! The gated Mac History window. Row actions stay with their existing
-//! owners; this view cannot reinterpret a file as something to paste.
+//! Unified History: dictations and captures in one list. On macOS it is
+//! always available; on Linux and Windows it sits behind Refined navigation.
+//! Row actions stay with their existing owners; paste receipts exist only on
+//! macOS.
 use super::*;
+#[cfg(target_os = "macos")]
 use crate::capture_host::paste_source::Id as Receipt;
+#[cfg(target_os = "macos")]
 use crate::capture_host::paste_source::Scope;
+#[cfg(target_os = "macos")]
 use crate::history::timeline::{self, Owner, PasteId, Row};
 use crate::history::{annotations, captures as saved};
 use crate::rune_ui::{
@@ -10,9 +15,13 @@ use crate::rune_ui::{
     captures::{self, Listed},
 };
 use rune::el;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(target_os = "macos")]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 /// A capture's picture in the detail: as wide as the card, and this tall at
 /// most.
@@ -27,35 +36,89 @@ pub(in crate::rune_ui) enum Filter {
     Annotations,
     Screenshots,
     Recordings,
-    Captures,
 }
 impl Filter {
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "history-tab-all",
+            Self::Dictations => "history-tab-dictations",
+            Self::Annotations => "history-tab-annotations",
+            Self::Screenshots => "history-tab-screenshots",
+            Self::Recordings => "history-tab-recordings",
+        }
+    }
     fn label(self) -> &'static str {
         match self {
-            Self::All => tr("All types"),
+            Self::All => tr("All"),
             Self::Dictations => tr("Dictations"),
             Self::Annotations => tr("Annotations"),
             Self::Screenshots => tr("Screenshots"),
-            Self::Recordings => tr("Screen recordings"),
-            Self::Captures => tr("Captures"),
+            Self::Recordings => tr("Recordings"),
         }
     }
     fn accepts(self, kind: Self) -> bool {
-        self == Self::All || self == kind || (self == Self::Captures && kind != Self::Dictations)
+        self == Self::All || self == kind
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    all: usize,
+    dictations: usize,
+    screenshots: usize,
+    recordings: usize,
+    annotations: usize,
+}
+impl Counts {
+    fn get(self, kind: Filter) -> usize {
+        match kind {
+            Filter::All => self.all,
+            Filter::Dictations => self.dictations,
+            Filter::Screenshots => self.screenshots,
+            Filter::Recordings => self.recordings,
+            Filter::Annotations => self.annotations,
+        }
     }
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Sources {
     library: bool,
+    recordings: bool,
     annotate: bool,
     roots: Vec<PathBuf>,
     days: Option<u32>,
 }
 
+fn kind_visible(ui: &Ui, kind: Filter) -> bool {
+    match kind {
+        Filter::All | Filter::Dictations => true,
+        Filter::Screenshots => cfg!(target_os = "macos") && ui.settings.capture_lab_on(),
+        Filter::Recordings => ui.settings.capture_lab_on(),
+        Filter::Annotations => {
+            ui.settings.capture.enabled
+                || (cfg!(target_os = "macos") && ui.settings.capture_lab_on())
+        }
+    }
+}
+
+fn active_filter(ui: &Ui) -> Filter {
+    let current = ui.history.unified.filter;
+    if kind_visible(ui, current) {
+        current
+    } else {
+        Filter::All
+    }
+}
+
 /// Merge on manifest identity without promoting an unmarked copy to a
-/// pasteable receipt. A library annotation and a ready Hex receipt for the
-/// same manifest produce one row with the completion timestamp.
-type FileRows = (Vec<Listed>, BTreeMap<PathBuf, Receipt>);
+/// pasteable receipt. On macOS, a library annotation and a ready Hex receipt
+/// for the same manifest produce one row with the completion timestamp.
+#[cfg(target_os = "macos")]
+type Receipts = BTreeMap<PathBuf, Receipt>;
+#[cfg(not(target_os = "macos"))]
+type Receipts = ();
+type FileRows = (Vec<Listed>, Receipts);
+#[cfg(target_os = "macos")]
 type MarkedCache = HashMap<
     PathBuf,
     (
@@ -65,9 +128,12 @@ type MarkedCache = HashMap<
         annotations::Annotation,
     ),
 >;
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct MarkedCache;
 
 fn capture_rows(s: &Sources, now: u64, cache: &mut MarkedCache) -> FileRows {
-    let files = if s.library {
+    let files = if s.library || s.recordings {
         saved::list("")
     } else {
         Vec::new()
@@ -77,7 +143,7 @@ fn capture_rows(s: &Sources, now: u64, cache: &mut MarkedCache) -> FileRows {
 
 #[cfg(test)]
 fn capture_rows_from(s: &Sources, now: u64, indexed: Vec<saved::CaptureEntry>) -> FileRows {
-    capture_rows_cached(s, now, indexed, &mut MarkedCache::new())
+    capture_rows_cached(s, now, indexed, &mut MarkedCache::default())
 }
 
 fn capture_rows_cached(
@@ -87,58 +153,71 @@ fn capture_rows_cached(
     cache: &mut MarkedCache,
 ) -> FileRows {
     let mut bundles = BTreeMap::new();
+    #[cfg(target_os = "macos")]
     let mut receipts = BTreeMap::new();
-    if s.library {
+    #[cfg(not(target_os = "macos"))]
+    let receipts = ();
+    // Off macOS there is no capture library or ready receipts, so Annotate's
+    // bundles come straight from its folders.
+    if s.library || (s.annotate && cfg!(not(target_os = "macos"))) {
         for a in annotations::in_folders(&s.roots, now) {
             bundles.insert(a.manifest_id.clone(), a);
         }
     }
-    if s.annotate {
-        let scope = Scope::in_roots(&s.roots, s.days);
-        let mut next = MarkedCache::new();
-        for ready in timeline::marked(&scope, timeline::MAX_MARKED, now) {
-            let Owner::Paste(PasteId::Capture(id)) = ready.id else {
-                continue;
-            };
-            let dir = id.bundle().to_path_buf();
-            let mtime = scrawl_capture::bundle::manifest_name(&dir)
-                .and_then(|name| std::fs::symlink_metadata(dir.join(name)).ok())
-                .and_then(|meta| meta.modified().ok());
-            let resolved = match (mtime, cache.remove(&dir)) {
-                (Some(m), Some((at, movie_path, cached_id, mut a)))
-                    if at == m && cached_id == id =>
-                {
-                    if let Some(movie) = &movie_path {
-                        let present = movie.is_file();
-                        a.movie = present.then(|| movie.clone());
-                        a.expired = !present;
+    #[cfg(target_os = "macos")]
+    {
+        if s.annotate {
+            let scope = Scope::in_roots(&s.roots, s.days);
+            let mut next = MarkedCache::new();
+            for ready in timeline::marked(&scope, timeline::MAX_MARKED, now) {
+                let Owner::Paste(PasteId::Capture(id)) = ready.id else {
+                    continue;
+                };
+                let dir = id.bundle().to_path_buf();
+                let mtime = scrawl_capture::bundle::manifest_name(&dir)
+                    .and_then(|name| std::fs::symlink_metadata(dir.join(name)).ok())
+                    .and_then(|meta| meta.modified().ok());
+                let resolved = match (mtime, cache.remove(&dir)) {
+                    (Some(m), Some((at, movie_path, cached_id, mut a)))
+                        if at == m && cached_id == id =>
+                    {
+                        if let Some(movie) = &movie_path {
+                            let present = movie.is_file();
+                            a.movie = present.then(|| movie.clone());
+                            a.expired = !present;
+                        }
+                        a.at_ms = ready.ready_at;
+                        Some((m, movie_path, a))
                     }
-                    a.at_ms = ready.ready_at;
-                    Some((m, movie_path, a))
+                    (m, _) => scope.resolve(&id, now).map(|(resolved_dir, manifest)| {
+                        let movie_path = manifest.video.as_ref().map(|v| resolved_dir.join(v));
+                        let mut a = annotations::from_manifest(&resolved_dir, manifest);
+                        a.at_ms = ready.ready_at;
+                        (m.unwrap_or(SystemTime::UNIX_EPOCH), movie_path, a)
+                    }),
+                };
+                let Some((m, movie_path, a)) = resolved else {
+                    continue;
+                };
+                if mtime.is_some() {
+                    next.insert(dir, (m, movie_path, id.clone(), a.clone()));
                 }
-                (m, _) => scope.resolve(&id, now).map(|(resolved_dir, manifest)| {
-                    let movie_path = manifest.video.as_ref().map(|v| resolved_dir.join(v));
-                    let mut a = annotations::from_manifest(&resolved_dir, manifest);
-                    a.at_ms = ready.ready_at;
-                    (m.unwrap_or(SystemTime::UNIX_EPOCH), movie_path, a)
-                }),
-            };
-            let Some((m, movie_path, a)) = resolved else {
-                continue;
-            };
-            if mtime.is_some() {
-                next.insert(dir, (m, movie_path, id.clone(), a.clone()));
+                receipts.insert(a.bundle.clone(), id);
+                bundles.insert(a.manifest_id.clone(), a);
             }
-            receipts.insert(a.bundle.clone(), id);
-            bundles.insert(a.manifest_id.clone(), a);
+            *cache = next;
+        } else {
+            cache.clear();
         }
-        *cache = next;
-    } else {
-        cache.clear();
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cache;
     let mut files = BTreeMap::new();
-    if s.library {
+    if s.library || s.recordings {
         for e in indexed {
+            if !s.library && e.kind != saved::CaptureKind::Recording {
+                continue;
+            }
             files.entry(e.file.clone()).or_insert(e);
         }
     }
@@ -154,6 +233,7 @@ fn capture_rows_cached(
 
 #[cfg(test)]
 mod proof;
+mod rail;
 
 #[derive(Default)]
 pub(in crate::rune_ui) struct Pane {
@@ -165,27 +245,27 @@ pub(in crate::rune_ui) struct Pane {
     source: Option<Sources>,
     last_read: Option<Instant>,
     revision: u64,
-    receipts: BTreeMap<PathBuf, Receipt>,
+    receipts: Receipts,
     marked_cache: MarkedCache,
     reader: Option<Receiver<(FileRows, MarkedCache)>>,
 }
 impl Pane {
     /// The type filter the pane draws, for scenes and tests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), not(target_os = "macos")), allow(dead_code))]
     pub(in crate::rune_ui) fn set_filter(&mut self, value: Filter) {
         self.filter = value;
     }
 
     pub(super) fn live() -> Self {
         Self {
-            enabled: crate::paste::recent::enabled(),
+            enabled: true,
             ..Default::default()
         }
     }
 }
 
 pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
-    if !ui.history.unified.enabled
+    if !super::dispatch::should_poll(ui)
         || ui.pane != Destination::History
         || ui.labs_open
         || ui.captures.fixture
@@ -195,7 +275,8 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
     }
     let settings = &ui.settings.capture;
     let sources = Sources {
-        library: ui.settings.labs.screenshots,
+        library: cfg!(target_os = "macos") && ui.settings.capture_lab_on(),
+        recordings: ui.settings.capture_lab_on(),
         annotate: settings.enabled,
         roots: settings.annotation_roots(),
         days: settings.bundle_days,
@@ -206,17 +287,21 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
         state.reader = None;
         state.last_read = None;
         ui.captures.entries.clear();
-        state.receipts.clear();
-        state.marked_cache.clear();
+        ui.captures.entries_version = ui.captures.entries_version.wrapping_add(1);
+        state.receipts = Default::default();
+        state.marked_cache = Default::default();
         state.source = Some(sources.clone());
         changed = true;
     }
     if let Some(rx) = &state.reader {
         match rx.try_recv() {
             Ok(((rows, receipts), cache)) => {
-                changed |= rows != ui.captures.entries || receipts != state.receipts;
-                state.receipts = receipts;
+                let entries_changed = rows != ui.captures.entries;
+                changed |= entries_changed || merge_receipts(receipts, &mut state.receipts);
                 state.marked_cache = cache;
+                if entries_changed {
+                    ui.captures.entries_version = ui.captures.entries_version.wrapping_add(1);
+                }
                 ui.captures.entries = rows;
                 state.reader = None;
             }
@@ -225,7 +310,7 @@ pub(in crate::rune_ui) fn poll(ui: &mut Ui) -> bool {
         }
     }
     let revision = saved::revision();
-    if (sources.library || sources.annotate)
+    if (sources.library || sources.recordings || sources.annotate)
         && (state.revision != revision
             || state
                 .last_read
@@ -261,55 +346,17 @@ fn filter(ui: &mut Ui, value: Filter) {
 }
 
 /// Opens the whole History from the picker's Show all row.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn show_all_history(ui: &mut Ui, tx: &mut Tx) {
     show_all(ui);
     super::super::show(ui, super::super::Destination::History, tx);
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn show_all(ui: &mut Ui) {
     filter(ui, Filter::All);
     ui.history.search = TextEdit::default();
     ui.history.reload(ui.settings.labs.history_stats);
-}
-fn types(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
-    let current = ui.history.unified.filter;
-    let menu = Menu::Pick("history-type");
-    let open = ui.open == Some(menu);
-    let trigger = Select::new::<&str>("history-type", &[])
-        .appearance(SelectAppearance::Inline)
-        .current(Some(current.label()))
-        .open(open)
-        .on_toggle(move |ui: &mut Ui| ui.open = (ui.open != Some(menu)).then_some(menu))
-        .trigger(p.k)
-        .label(tr("Type"))
-        .a11y_value(current.label());
-    let mut menu = KitMenu::new("history-types")
-        .trigger(trigger)
-        .placement(Placement::BottomEnd)
-        .open(open)
-        .on_close(|ui: &mut Ui| ui.open = None);
-    for f in [
-        Filter::All,
-        Filter::Dictations,
-        Filter::Annotations,
-        Filter::Screenshots,
-        Filter::Recordings,
-    ] {
-        if matches!(f, Filter::Screenshots | Filter::Recordings) && !ui.settings.labs.screenshots {
-            continue;
-        }
-        if f == Filter::Annotations
-            && !(ui.settings.capture.enabled || ui.settings.labs.screenshots)
-        {
-            continue;
-        }
-        menu = menu.item(
-            MenuItem::new(f.label())
-                .checked(current == f)
-                .on_select(move |ui: &mut Ui| filter(ui, f)),
-        );
-    }
-    menu.build(p.k, layer)
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +375,7 @@ impl Entry<'_> {
             },
         }
     }
+    #[cfg(target_os = "macos")]
     fn projected(self, ui: &Ui) -> Row<Owner> {
         match self {
             Self::Words(e) => Row::words(
@@ -345,6 +393,13 @@ impl Entry<'_> {
                 ui.history.unified.receipts.get(&a.bundle),
             ),
             Self::File(Listed::Saved(e)) => Row::file(e.at_ms, &e.file, None),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn at_ms(self) -> u64 {
+        match self {
+            Self::Words(e) => e.timestamp_ms,
+            Self::File(e) => e.at_ms(),
         }
     }
     fn matches(self, terms: &[String]) -> bool {
@@ -403,7 +458,7 @@ fn empty(ui: &Ui, p: Paint) -> El {
             p,
             "history-empty",
             ld::HISTORY_ICON,
-            tr("History is off."),
+            tr("History is off"),
             Some(tr("Choose how long to keep dictations to see them here.")),
         )
     } else {
@@ -417,7 +472,7 @@ fn empty(ui: &Ui, p: Paint) -> El {
     }
 }
 
-fn rows<'a>(ui: &'a Ui) -> Vec<Entry<'a>> {
+fn rows_with_counts<'a>(ui: &'a Ui) -> (Vec<Entry<'a>>, Counts) {
     let query: Vec<_> = ui
         .history
         .search
@@ -425,40 +480,112 @@ fn rows<'a>(ui: &'a Ui) -> Vec<Entry<'a>> {
         .split_whitespace()
         .map(str::to_lowercase)
         .collect();
-    let mut rows = ui
+    let mut counts = Counts {
+        dictations: ui.history.entries.len(),
+        ..Default::default()
+    };
+    let active = active_filter(ui);
+    let mut matched: Vec<_> = ui
         .history
         .entries
         .iter()
         .map(Entry::Words)
-        .chain(ui.captures.entries.iter().map(Entry::File))
-        .filter(|r| ui.history.unified.filter.accepts(r.kind()) && r.matches(&query))
-        .collect::<Vec<_>>();
-    rows.sort_by_cached_key(|e| {
+        .filter(|r| active.accepts(r.kind()))
+        .collect();
+    for entry in &ui.captures.entries {
+        let row = Entry::File(entry);
+        if !row.matches(&query) {
+            continue;
+        }
+        let kind = row.kind();
+        if !kind_visible(ui, kind) {
+            continue;
+        }
+        match kind {
+            Filter::Screenshots => counts.screenshots += 1,
+            Filter::Recordings => counts.recordings += 1,
+            Filter::Annotations => counts.annotations += 1,
+            Filter::All | Filter::Dictations => {}
+        }
+        if active.accepts(kind) {
+            matched.push(row);
+        }
+    }
+    counts.all = counts.dictations + counts.screenshots + counts.recordings + counts.annotations;
+    #[cfg(target_os = "macos")]
+    matched.sort_by_cached_key(|e| {
         let r = e.projected(ui);
         std::cmp::Reverse((r.ready_at, r.id))
     });
-    rows
+    #[cfg(not(target_os = "macos"))]
+    matched.sort_by_cached_key(|e| {
+        let tie = match *e {
+            Entry::Words(entry) => Tie::Words(entry.id),
+            Entry::File(entry) => Tie::File(listed_key(entry)),
+        };
+        std::cmp::Reverse((e.at_ms(), tie))
+    });
+    (matched, counts)
+}
+
+/// Tie-break like `timeline::Owner`: dictations before files, each descending.
+#[cfg(not(target_os = "macos"))]
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Tie {
+    File(PathBuf),
+    Words(u64),
+}
+
+#[cfg(target_os = "macos")]
+fn merge_receipts(receipts: Receipts, state: &mut Receipts) -> bool {
+    let changed = receipts != *state;
+    *state = receipts;
+    changed
+}
+
+#[cfg(not(target_os = "macos"))]
+fn merge_receipts(_receipts: Receipts, _state: &mut Receipts) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn rows<'a>(ui: &'a Ui) -> Vec<Entry<'a>> {
+    rows_with_counts(ui).0
 }
 /// A capture row's card: its kind, its picture, its words, and how it was
-/// made, with the actions its file has (Open in Editor, Copy, Show in
-/// Finder, Move to Trash behind a confirmation).
+/// made, with the actions its file has (Open in Editor on macOS, Open on Linux
+/// and Windows, Copy, Show in Finder, Move to Trash — confirming when
+/// `confirm_delete` is on).
 fn file_detail(ui: &Ui, p: Paint, entry: &Listed) -> El {
     use crate::rune_ui::list_detail as ld;
     let id = entry.id();
     let at = entry.at_ms();
-    let armed = ui
-        .captures
-        .confirm_trash
-        .as_ref()
-        .is_some_and(|(armed, _)| *armed == id);
+    let confirm_delete = captures::confirm_delete(ui);
+    let armed = confirm_delete
+        && ui
+            .captures
+            .confirm_trash
+            .as_ref()
+            .is_some_and(|(armed, _)| *armed == id);
     let mut actions = Vec::new();
     if !armed {
+        #[cfg(target_os = "macos")]
         if matches!(entry, Listed::Annotated(_)) {
             actions.push(ld::ghost_icon(
                 p,
                 "file-open",
                 ld::EDIT_ICON,
                 tr("Open in Editor"),
+                move |ui: &mut Ui, _| captures::open(ui, id),
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if captures::open_target(entry).is_some() {
+            actions.push(ld::ghost_icon(
+                p,
+                "file-open",
+                ld::EDIT_ICON,
+                tr("Open"),
                 move |ui: &mut Ui, _| captures::open(ui, id),
             ));
         }
@@ -474,7 +601,11 @@ fn file_detail(ui: &Ui, p: Paint, entry: &Listed) -> El {
             p,
             "file-trash",
             ld::TRASH_ICON,
-            tr("Move to Trash…"),
+            if confirm_delete {
+                tr("Move to Trash…")
+            } else {
+                tr("Move to Trash")
+            },
             move |ui: &mut Ui, _| captures::trash(ui, id),
         ));
     }
@@ -531,10 +662,10 @@ fn file_detail(ui: &Ui, p: Paint, entry: &Listed) -> El {
     let mut facts = Vec::new();
     if let Listed::Annotated(annotation) = entry {
         if let Some(app) = &annotation.app {
-            facts.push((tr("Application"), app.clone()));
+            facts.push((tr("Application"), app.clone(), None));
         }
         if let Some(sent) = &annotation.sent_to {
-            facts.push((tr("Sent to"), sent.clone()));
+            facts.push((tr("Sent to"), sent.clone(), None));
         }
     }
     body = body.child(ld::facts(p, facts));
@@ -561,13 +692,8 @@ fn entry_kind_label(entry: &Listed) -> &'static str {
 }
 
 pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
-    // With no captures to mix in, the filter would list one kind.
-    let mut actions = Vec::new();
-    if ui.settings.capture.enabled || ui.settings.labs.screenshots {
-        actions.push(types(ui, p, layer));
-    }
-    actions.extend(header_actions(ui, p, layer));
-    let all_rows = rows(ui);
+    let actions = header_actions(ui, p);
+    let (all_rows, counts) = rows_with_counts(ui);
     let n = all_rows.len();
     let searching = !ui.history.search.text.trim().is_empty();
     let mut list = col().key("history-list").label(tr("History"));
@@ -587,7 +713,6 @@ pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
                         title: e.title(),
                         meta: captures::meta(e),
                         meta_ink: None,
-                        note: None,
                         time: event_age(e.at_ms()),
                         hover: vec![captures::copy_action(ui, p, id, true)],
                         selected: picked,
@@ -616,10 +741,7 @@ pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
                                 |app| format!("{} · {app}", tr(e.kind.label())),
                             )
                         },
-                        // A cancelled dictation is History-only; its kind
-                        // line says so, faint, under the words it kept.
-                        meta_ink: e.cancelled.then(|| p.faint()),
-                        note: None,
+                        meta_ink: None,
                         time: event_age(e.timestamp_ms),
                         hover: vec![copy_action(ui, p, id, true)],
                         selected: ui.history.is_selected(id),
@@ -630,23 +752,9 @@ pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
         };
         list = list.child(el.position_in_set(i + 1, n));
     }
-    if n == 0 {
-        list = list.child(ld::empty_state(
-            p,
-            "history-empty",
-            ld::HISTORY_ICON,
-            tr("No matching items"),
-            None,
-        ));
-    }
-    let search = TextInput::new(&ui.history.search)
-        .placeholder(tr("Search history"))
-        .width(None)
-        .leading_icon(p.k.glyph.search)
-        .on_edit(|ui: &mut Ui| &mut ui.history.search)
-        .build(p.k)
-        .key("history-search");
-    let column = ld::list_column(p, search, "history-scroll", list);
+    let search = super::dispatch::search_field(ui, p);
+    let rail = rail::filter_rail(ui, p, counts, tr("Filter"));
+    let column = ld::list_column_with_rail(p, search, rail, "history-scroll", list);
     let picked = picked(ui, &all_rows);
     // A search or the type filter can leave the chosen dictation out of the
     // list; its card goes with it, as History's own search does.
@@ -658,17 +766,30 @@ pub(super) fn view(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
     let detail = match picked {
         Some(entry) => file_detail(ui, p, entry),
         None if chosen => detail(ui, p, layer),
+        // Nothing matches: said once, where a meeting search says it.
+        None if n == 0 => ld::empty_state(
+            p,
+            "history-empty",
+            ld::SEARCH_ICON,
+            tr("No matching items"),
+            // The search hid them, or else the type filter did.
+            Some(if searching {
+                tr("Try another search")
+            } else {
+                tr("Try another type")
+            }),
+        ),
         None => ld::empty_state(
             p,
             "history-detail",
             ld::HISTORY_ICON,
-            tr("Select a history entry."),
-            None,
+            tr("Select a history entry"),
+            Some(tr("Its text and details show here")),
         ),
     };
     // One empty state for a History with nothing at all; every other state
-    // keeps the list's width and the card beside it, as History always does.
-    let body = if n == 0 && !searching {
+    // (including an empty filter tab) keeps the list column, rail, and card.
+    let body = if n == 0 && !searching && active_filter(ui) == Filter::All {
         empty(ui, p)
     } else {
         ld::body(p, "history-body", column, detail)

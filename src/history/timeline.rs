@@ -176,6 +176,7 @@ mod tests {
         );
         history.clear().unwrap();
         assert!(history.resolve_paste(key, now_ms()).is_none());
+        drop(history);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -197,6 +198,7 @@ mod tests {
                         kind: HistoryKind::Dictation,
                         raw_text: format!("entry {i}"),
                         final_text: format!("entry {i}"),
+                        ocr_prompt: None,
                         application: None,
                         processing: None,
                         audio_ms: 100,

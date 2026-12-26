@@ -27,6 +27,9 @@ extension FullKeyboardEngine {
         var downTime: TimeInterval?
         /// True once a spacebar press is held `trackpadHoldDelay` (`holdSpace`).
         var isTrackpad = false
+        /// True once a held spacebar press started a dictation instead (Settings › Labs › Hold
+        /// space to dictate): letting go types no space, as a held trackpad types none.
+        var heldToDictate = false
         /// True once a spacebar press slides before its hold (`holdSpace`) while it switches
         /// language: letting go far enough along switches instead of typing a space.
         var isLanguageSwipe = false
@@ -39,6 +42,8 @@ extension FullKeyboardEngine {
         /// True when the likelier next letter claimed this touch from the key under it; a
         /// small move then keeps it rather than sliding back (`letterReach`).
         var claimed = false
+        /// How far outside its key's hit frame a claimed touch came down.
+        var claimReach: CGFloat = 0
         /// Where the finger went down, before a strip touch moved onto row 1 (Adaptive touch).
         var downPoint: CGPoint = .zero
         /// A docked iPad key pulled down (`KeyboardFlicks`): how far its character has come, 0 to 1;

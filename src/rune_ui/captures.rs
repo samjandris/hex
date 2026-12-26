@@ -1,71 +1,29 @@
-//! The Captures pane (Labs › Screenshots): every capture from the last 30
-//! days, newest first: the shots and recordings the Lab saved, and
-//! Annotate's annotations and replays, each with its thumbnail, kind and
-//! length, time, and the words said over it, which the search reads. A
-//! click opens one in the editor and a drag carries its file out; Copy and
-//! Move to Trash wait on the row's hover. It reads the capture history
-//! (`history::captures`) and the captures folder (`history::annotations`)
-//! only while it shows, and again only once either changes.
+//! Capture rows shared with unified History: the shots and recordings the
+//! capture history saved in the last 30 days, and Annotate's annotations and
+//! replays from the captures folder. A row opens in the editor on macOS and,
+//! on Linux and Windows, its movie or picture in the default app; it carries
+//! its file out on a drag, and offers Copy, Reveal, and Move to Trash.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rune::{Align, Cursor, El, Icon, TextEdit, Tx, col, el, row, text};
-use rune_kit::TextInput;
+use rune::{El, Icon};
 
 use super::Ui;
-use super::controls::{METRICS, Paint};
+use super::controls::Paint;
 use super::list_detail as ld;
-use crate::desktop::i18n::{event_age, tr};
-use crate::history::annotations::{self, Annotation};
+use crate::desktop::i18n::tr;
+use crate::history::annotations::Annotation;
 #[cfg(any(target_os = "macos", test))]
 use crate::history::captures::CaptureWord;
 use crate::history::captures::{self, CaptureEntry, CaptureKind};
 
-pub(super) static CAPTURES_ICON: Icon = Icon {
-    name: "hex-captures",
-    view: 24.0,
-    body: include_str!("../../assets/icons/captures.svg"),
-};
 pub(super) static FINDER_ICON: &Icon = &rune_theme_opencode::icons::FOLDER;
-
-/// A row's thumbnail, the shape of a display.
-const THUMB: (f32, f32) = (72.0, 45.0);
-/// How far the list fades as rows slide under the search field.
-const FADE: (f32, f32) = (18.0, 28.0);
-/// The most thumbnails kept decoded.
-const MAX_THUMBS: usize = 240;
 
 /// The row whose copy just reached the clipboard, set by the copying thread.
 static COPIED: Mutex<Option<u64>> = Mutex::new(None);
-
-#[derive(Default)]
-struct ThumbCache {
-    entries: HashMap<u64, (u64, rune::Image)>,
-    clock: u64,
-}
-
-impl ThumbCache {
-    fn get(&mut self, id: u64) -> Option<&rune::Image> {
-        let slot = self.entries.get_mut(&id)?;
-        self.clock = self.clock.wrapping_add(1);
-        slot.0 = self.clock;
-        Some(&slot.1)
-    }
-
-    fn insert(&mut self, id: u64, image: rune::Image) {
-        if !self.entries.contains_key(&id)
-            && self.entries.len() >= MAX_THUMBS
-            && let Some((&oldest, _)) = self.entries.iter().min_by_key(|(_, (used, _))| *used)
-        {
-            self.entries.remove(&oldest);
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.entries.insert(id, (self.clock, image));
-    }
-}
 
 /// One row: a shot or recording the Lab saved, or an Annotate capture.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,25 +85,19 @@ impl Listed {
 
 #[derive(Default)]
 pub(super) struct CapturesPane {
-    pub(super) view: super::scrawl::View,
     pub(super) confirm_trash: Option<(u64, PathBuf)>,
     pub(super) entries: Vec<Listed>,
-    search: TextEdit,
-    /// The query the entries were read for.
-    searched: String,
-    /// The capture history's and the captures folder's revisions they were
-    /// read at; `None` before the first read.
-    revision: Option<(u64, u64)>,
-    /// Decodes the thumbnails off the window's thread; the window sets it.
+    /// Bumped whenever `entries` changes.
+    pub(super) entries_version: u64,
+    /// Decodes the pictures off the window's thread; the window sets it.
     cache: Option<rune::ImageCache>,
-    thumbs: RefCell<ThumbCache>,
     /// Larger pictures for the unified History's detail, decoded from the
-    /// same files; a fixture fills them directly.
-    #[cfg(all(target_os = "macos", hex_capture))]
+    /// files; a fixture fills them directly.
+    #[cfg(hex_capture)]
     pictures: RefCell<HashMap<u64, rune::Image>>,
     /// The entry whose Copy was pressed last.
     copied: Option<u64>,
-    /// A fixture: its entries and thumbnails are set, never read.
+    /// A fixture: its entries and pictures are set, never read.
     pub(super) fixture: bool,
 }
 
@@ -154,9 +106,9 @@ impl CapturesPane {
         self.cache = Some(cache);
     }
 
-    /// Entry `entry`'s picture at `width` points, for the unified History's
-    /// detail; the list's own 72-point thumbs stay in [`Self::thumbnail`].
-    #[cfg(all(target_os = "macos", hex_capture))]
+    /// Entry `entry`'s picture at `width` points, for unified History's
+    /// detail.
+    #[cfg(hex_capture)]
     pub(super) fn picture(&self, entry: &Listed, width: f32) -> Option<rune::Pixels> {
         if let Some(image) = self.pictures.borrow().get(&entry.id())
             && image.is_ready()
@@ -173,52 +125,18 @@ impl CapturesPane {
         (image.is_ready() && image.error().is_none()).then(|| image.pixels().clone())
     }
 
-    /// While the pane shows, reads the list again when the search, the
-    /// capture history, or the captures folder changed, and shows a copy
-    /// that reached the clipboard.
-    pub(super) fn poll(&mut self, visible: bool) -> bool {
+    /// Shows a copy that reached the clipboard.
+    pub(super) fn poll(&mut self) -> bool {
         let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner()).take();
         let changed = copied.is_some();
         if copied.is_some() {
             self.copied = copied;
         }
-        if !visible || self.fixture {
-            return changed;
-        }
-        annotations::refresh();
-        let revision = (captures::revision(), annotations::revision());
-        if self.search.text == self.searched && self.revision == Some(revision) {
-            return changed;
-        }
-        let previous = std::mem::take(&mut self.entries);
-        self.searched = self.search.text.clone();
-        self.revision = Some(revision);
-        self.entries = merged(
-            captures::list(&self.searched),
-            annotations::list(&self.searched),
-        );
-        self.entries != previous || changed
+        changed
     }
 
     fn entry(&self, id: u64) -> Option<&Listed> {
         self.entries.iter().find(|entry| entry.id() == id)
-    }
-
-    /// Entry `id`'s thumbnail, asked for the first time it shows; none
-    /// while it decodes or when it has none.
-    fn thumbnail(&self, entry: &Listed) -> Option<rune::Pixels> {
-        let id = entry.id();
-        let mut thumbs = self.thumbs.borrow_mut();
-        if thumbs.get(id).is_none() {
-            let cache = self.cache.as_ref()?;
-            let path = match entry {
-                Listed::Saved(_) => captures::thumbnail(id)?,
-                Listed::Annotated(annotation) => annotation.picture.clone()?,
-            };
-            thumbs.insert(id, cache.file(path, THUMB.0, 2.0));
-        }
-        let image = thumbs.get(id)?;
-        (image.is_ready() && image.error().is_none()).then(|| image.pixels().clone())
     }
 
     /// Four captures, one a recording and one an annotation with words said
@@ -290,13 +208,7 @@ impl CapturesPane {
             (2, [120, 80, 190]),
             (1, [40, 150, 110]),
         ] {
-            let image = cache.rgba(160, 100, fixture_thumbnail(160, 100, hue));
-            let _ = image.wait();
-            while image.pixels().size() == (0, 0) {
-                std::thread::yield_now();
-            }
-            pane.thumbs.borrow_mut().insert(id, image);
-            #[cfg(all(target_os = "macos", hex_capture))]
+            #[cfg(hex_capture)]
             pane.pictures
                 .borrow_mut()
                 .insert(id, cache.rgba(720, 450, fixture_thumbnail(720, 450, hue)));
@@ -333,17 +245,6 @@ fn fixture_thumbnail(w: u32, h: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
     rgba
 }
 
-/// The Lab's captures and Annotate's in one list, newest first.
-fn merged(saved: Vec<CaptureEntry>, annotated: Vec<Annotation>) -> Vec<Listed> {
-    let mut listed: Vec<Listed> = saved
-        .into_iter()
-        .map(Listed::Saved)
-        .chain(annotated.into_iter().map(Listed::Annotated))
-        .collect();
-    listed.sort_by_key(|entry| std::cmp::Reverse(entry.at_ms()));
-    listed
-}
-
 /// What a row says under its title: the kind, and a recording's length or
 /// a shot's size, or that an annotation's movie has expired.
 pub(super) fn meta(entry: &Listed) -> String {
@@ -372,7 +273,8 @@ pub(super) fn meta(entry: &Listed) -> String {
 
 /// Opens entry `id` in the editor: a shot with the words said over it, a
 /// recording or an annotation's movie to trim, or the picture of an
-/// annotation whose movie expired.
+/// annotation whose movie expired. Linux and Windows open the same file in
+/// its default app.
 pub(super) fn open(ui: &mut Ui, id: u64) {
     let Some(entry) = ui.captures.entry(id) else {
         return;
@@ -391,8 +293,31 @@ pub(super) fn open(ui: &mut Ui, id: u64) {
         }
         Listed::Annotated(annotation) => open_annotation(annotation),
     }
+    // Linux and Windows have no editor yet, so the row opens its movie or
+    // picture in the default app rather than doing nothing.
     #[cfg(not(target_os = "macos"))]
-    let _ = entry;
+    {
+        if let Some(path) = open_target(entry)
+            && let Err(error) = rune::open_path(path)
+        {
+            tracing::warn!(%error, "could not open the capture");
+            crate::feedback::play(crate::feedback::Tone::Error);
+        }
+    }
+}
+
+/// What a click opens where there is no editor: a saved shot or recording's
+/// file, or an annotation's movie, else its picture once the movie expired.
+/// An annotation with neither opens nothing rather than its package folder.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(super) fn open_target(entry: &Listed) -> Option<&Path> {
+    match entry {
+        Listed::Saved(saved) => Some(saved.file.as_path()),
+        Listed::Annotated(annotation) => annotation
+            .movie
+            .as_deref()
+            .or(annotation.picture.as_deref()),
+    }
 }
 
 /// Opens an annotation in the editor: its movie to trim, or its picture
@@ -456,11 +381,17 @@ pub(super) fn copy(ui: &mut Ui, id: u64) {
     ui.captures.copied = None;
     let spawned = std::thread::Builder::new()
         .name("hex-capture-copy".into())
-        .spawn(move || match copy_entry(&entry) {
-            Ok(()) => *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(id),
-            Err(error) => {
-                tracing::warn!(error = format!("{error:#}"), "could not copy the capture");
-                crate::feedback::play(crate::feedback::Tone::Error);
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            let outcome = objc2::rc::autoreleasepool(|_| copy_entry(&entry));
+            #[cfg(not(target_os = "macos"))]
+            let outcome = copy_entry(&entry);
+            match outcome {
+                Ok(()) => *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(id),
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "could not copy the capture");
+                    crate::feedback::play(crate::feedback::Tone::Error);
+                }
             }
         });
     if let Err(error) = spawned {
@@ -511,8 +442,28 @@ pub(super) fn reveal(ui: &mut Ui, id: u64) {
     }
 }
 
-/// Arms two-step delete confirmation on the first click, and moves entry
-/// `id`'s file or annotation bundle to the Trash on the confirming click.
+/// Whether moving a capture to the Trash asks for a second confirming click.
+/// On macOS it follows `screenshots.confirm_delete`; elsewhere moving to the
+/// Trash always asks for confirmation.
+pub(super) fn confirm_delete(ui: &Ui) -> bool {
+    #[cfg(all(target_os = "macos", hex_capture))]
+    {
+        if ui.settings.labs.capture {
+            ui.settings.screenshots.confirm_delete
+        } else {
+            true
+        }
+    }
+    #[cfg(not(all(target_os = "macos", hex_capture)))]
+    {
+        let _ = ui;
+        true
+    }
+}
+
+/// With delete confirmation enabled, arms two-step confirmation on the first
+/// click and moves entry `id`'s file or annotation bundle to the Trash on the
+/// confirming click. Otherwise moves it to the Trash immediately.
 pub(super) fn trash(ui: &mut Ui, id: u64) {
     let Some(at) = ui
         .captures
@@ -530,106 +481,27 @@ pub(super) fn trash(ui: &mut Ui, id: u64) {
             Listed::Saved(e) => e.file.clone(),
         },
     );
-    if ui.captures.confirm_trash.take().as_ref() != Some(&target) {
-        ui.captures.confirm_trash = Some(target);
-        return;
+    if confirm_delete(ui) {
+        if ui.captures.confirm_trash.take().as_ref() != Some(&target) {
+            ui.captures.confirm_trash = Some(target);
+            return;
+        }
+    } else {
+        ui.captures.confirm_trash = None;
     }
     let path = match ui.captures.entries.remove(at) {
         Listed::Saved(entry) => entry.file,
         Listed::Annotated(annotation) => annotation.bundle,
     };
+    ui.captures.entries_version = ui.captures.entries_version.wrapping_add(1);
     if !ui.captures.fixture {
         super::screenshot_thumbnail::files::trash(path);
     }
 }
 
-/// The search over the list, or the empty state.
-pub(super) fn pane(ui: &Ui, p: Paint) -> El {
-    let pane = &ui.captures;
-    let screenshots = ui.settings.labs.screenshots;
-    let searching = !pane.searched.trim().is_empty();
-    if pane.entries.is_empty() && !searching {
-        let (icon, title, detail) = if screenshots {
-            (
-                &CAPTURES_ICON,
-                tr("No captures yet."),
-                tr("Shots, recordings, and annotations from the last 30 days show here."),
-            )
-        } else {
-            (
-                &super::sidebar::SCRAWL_ICON,
-                tr("No annotations yet."),
-                tr("Annotations from the last 30 days show here."),
-            )
-        };
-        return ld::empty_state(p, "captures-empty", icon, title, Some(detail));
-    }
-    let label = if screenshots {
-        tr("Captures")
-    } else {
-        tr("Annotations")
-    };
-    let count = pane.entries.len();
-    let list = if pane.entries.is_empty() {
-        col()
-            .key("captures-list")
-            .label(label)
-            .child(ld::empty_state(
-                p,
-                "captures-empty",
-                ld::SEARCH_ICON,
-                if screenshots {
-                    tr("No captures match.")
-                } else {
-                    tr("No annotations match.")
-                },
-                None,
-            ))
-    } else {
-        col()
-            .key("captures-list")
-            .label(label)
-            .growth(rune::GrowthSpec::default())
-            .virtual_rows(
-                count,
-                THUMB.1 + 16.0,
-                |ui: &Ui, index| {
-                    std::borrow::Cow::Owned(format!("capture{}", ui.captures.entries[index].id()))
-                },
-                move |ui: &Ui, index| {
-                    let count = ui.captures.entries.len();
-                    item(ui, p, &ui.captures.entries[index]).position_in_set(index + 1, count)
-                },
-            )
-    };
-    let search = TextInput::new(&pane.search)
-        .placeholder(if screenshots {
-            tr("Search captures")
-        } else {
-            tr("Search annotations")
-        })
-        .width(None)
-        .leading_icon(p.k.glyph.search)
-        .on_edit(|ui: &mut Ui| &mut ui.captures.search)
-        .build(p.k)
-        .key("captures-search");
-    col()
-        .key("captures-pane")
-        .grow(1.0)
-        .shrink()
-        .px(ld::HANG)
-        .child(search)
-        .child(super::faded_body(
-            p.k,
-            "captures-scroll",
-            super::lists::source_list(list),
-            FADE,
-        ))
-}
-
 /// The Copy action a unified History row shows in its hover, in the age's
 /// place: a capture's file or bundle goes on the clipboard.
-#[cfg(all(target_os = "macos", hex_capture))]
+#[cfg(hex_capture)]
 pub(super) fn copy_action(ui: &Ui, p: Paint, id: u64, in_row: bool) -> El {
     let copied = ui.captures.copied == Some(id);
     ld::row_action(
@@ -643,163 +515,6 @@ pub(super) fn copy_action(ui: &Ui, p: Paint, id: u64, in_row: bool) -> El {
         if copied { tr("Copied") } else { tr("Copy") },
         move |ui: &mut Ui, _| copy(ui, id),
     )
-}
-
-/// One capture: its thumbnail, its words (or file name) over its kind and
-/// length, and its time, which Copy, Show in Finder, and Move to Trash take
-/// the place of on hover.
-pub(super) fn item(ui: &Ui, p: Paint, entry: &Listed) -> El {
-    let c = &p.k.c;
-    let id = entry.id();
-    let title = entry.title();
-    let meta = meta(entry);
-    let time = event_age(entry.at_ms());
-    let mut thumb = el()
-        .key("thumb")
-        .size(THUMB.0, THUMB.1)
-        .radius(p.k.radius.sm)
-        .fill(c.layer_01)
-        .clip_soft(0.0)
-        .a11y_hidden();
-    if let Some(pixels) = ui.captures.thumbnail(entry) {
-        thumb = thumb.pixels_fit(&pixels, rune::SurfaceFit::Fill);
-    }
-    let thumb = thumb.child(
-        el().absolute(0.0, 0.0)
-            .size(THUMB.0, THUMB.1)
-            .radius(p.k.radius.sm)
-            .border(p.hair, c.border_weak),
-    );
-    let copied = ui.captures.copied == Some(id);
-    let actions = vec![
-        ld::row_action(
-            p,
-            "row-copy",
-            if copied {
-                p.k.glyph.check_small
-            } else {
-                ld::COPY_ICON
-            },
-            tr("Copy"),
-            move |ui: &mut Ui, _| copy(ui, id),
-        ),
-        ld::row_action(
-            p,
-            "row-reveal",
-            FINDER_ICON,
-            reveal_label(),
-            move |ui: &mut Ui, _| reveal(ui, id),
-        ),
-        ld::row_action(
-            p,
-            "row-trash",
-            ld::TRASH_ICON,
-            tr("Move to Trash"),
-            move |ui: &mut Ui, _| trash(ui, id),
-        ),
-    ];
-    let confirming = ui
-        .captures
-        .confirm_trash
-        .as_ref()
-        .is_some_and(|(armed, _)| *armed == id);
-    let actions = if confirming {
-        vec![
-            ld::row_action(
-                p,
-                "trash-cancel",
-                p.k.glyph.close,
-                tr("Cancel"),
-                |ui: &mut Ui, _| ui.captures.confirm_trash = None,
-            ),
-            ld::row_action(
-                p,
-                "trash-confirm",
-                p.k.glyph.check_small,
-                tr("Confirm delete"),
-                move |ui: &mut Ui, _| trash(ui, id),
-            ),
-        ]
-    } else {
-        actions
-    };
-    let time_el = text(time.clone())
-        .key("time")
-        .font(p.k.ty.small)
-        .color(p.faint())
-        .align(Align::End)
-        .a11y_hidden();
-    let time_el = if confirming {
-        time_el.opacity(0.0)
-    } else {
-        time_el.group_opacity(1.0, 0.0)
-    };
-    let hover_el = row()
-        .key("hover")
-        .gap(2.0)
-        .center_y()
-        .pin(None, Some(-5.0), Some(ld::row_action_inset(p)), None)
-        .children(actions);
-    let hover_el = if confirming {
-        hover_el.opacity(1.0)
-    } else {
-        hover_el.group_opacity(0.0, 1.0)
-    };
-    let end = el().key("end").child(time_el).child(hover_el);
-    let row_el = row()
-        .key(format!("capture{id}"))
-        .role("listitem")
-        .label(title.clone())
-        .description(format!("{meta} · {time}"))
-        .px(METRICS.row_px)
-        .py(8.0)
-        .gap(12.0)
-        .center_y()
-        .radius(p.k.radius.md)
-        .hover(c.hover)
-        .hover_group()
-        .cursor(Cursor::Pointer)
-        .child(thumb)
-        .child(
-            col()
-                .key("words")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .key("top")
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            text(title)
-                                .key("title")
-                                .font(p.k.ty.ui_medium)
-                                .color(p.text())
-                                .grow(1.0)
-                                .shrink()
-                                .truncate()
-                                .a11y_hidden(),
-                        )
-                        .child(end),
-                )
-                .child(
-                    text(meta)
-                        .key("meta")
-                        .font(p.k.ty.small)
-                        .color(p.muted())
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        )
-        .on_press_tx(move |ui: &mut Ui, _: &mut Tx| open(ui, id))
-        .drag_out(move |ui: &Ui| {
-            ui.captures
-                .entry(id)
-                .map(|entry| rune::DragItem::new().file(entry.file().to_path_buf()))
-        });
-    super::lists::source_item(row_el, false)
 }
 
 #[cfg(test)]
@@ -834,82 +549,96 @@ mod tests {
         );
     }
 
+    /// Without an editor, a click opens an annotation's movie, else its
+    /// picture, and never its package folder.
     #[test]
-    fn deleting_a_capture_always_requires_confirmation() {
+    fn a_click_opens_the_movie_then_the_picture_never_the_package() {
+        let pane = CapturesPane::fixture();
+        let Some(Listed::Annotated(annotation)) = pane
+            .entries
+            .iter()
+            .find(|entry| matches!(entry, Listed::Annotated(_)))
+            .cloned()
+        else {
+            panic!("the fixture lists an annotation");
+        };
+        let movie = annotation.movie.clone().expect("fixture movie");
+        let mut entry = Listed::Annotated(annotation);
+        assert_eq!(open_target(&entry), Some(movie.as_path()));
+
+        let Listed::Annotated(annotation) = &mut entry else {
+            unreachable!()
+        };
+        annotation.movie = None;
+        annotation.expired = true;
+        let picture = annotation.bundle.join("frames/frame-01.png");
+        annotation.picture = Some(picture.clone());
+        assert_eq!(open_target(&entry), Some(picture.as_path()));
+
+        let Listed::Annotated(annotation) = &mut entry else {
+            unreachable!()
+        };
+        annotation.picture = None;
+        assert_eq!(open_target(&entry), None, "no package folder");
+
+        let saved = pane
+            .entries
+            .iter()
+            .find(|entry| matches!(entry, Listed::Saved(_)))
+            .expect("the fixture lists a saved shot");
+        assert_eq!(open_target(saved), Some(saved.file()));
+    }
+
+    #[test]
+    fn deleting_a_capture_only_requires_confirmation_when_enabled() {
         let mut ui = super::super::scenes::portal_fixture();
         ui.captures = CapturesPane::fixture();
+        assert!(!ui.settings.screenshots.confirm_delete, "off by default");
+
+        // 1. With the Capture lab off, macOS still always requires
+        // confirmation. With it on and confirmation off, macOS deletes on the
+        // first click; every other build always requires confirmation.
+        #[cfg(all(target_os = "macos", hex_capture))]
+        {
+            assert!(confirm_delete(&ui), "Capture lab off confirms");
+            ui.settings.labs.capture = true;
+            assert!(!confirm_delete(&ui));
+            let before = ui.captures.entries.len();
+            let id = ui.captures.entries[0].id();
+            trash(&mut ui, id);
+            assert_eq!(ui.captures.entries.len(), before - 1);
+            assert!(ui.captures.confirm_trash.is_none());
+        }
+        #[cfg(not(all(target_os = "macos", hex_capture)))]
+        {
+            assert!(confirm_delete(&ui));
+            let before = ui.captures.entries.len();
+            let id = ui.captures.entries[0].id();
+            trash(&mut ui, id);
+            assert_eq!(ui.captures.entries.len(), before);
+            assert_eq!(
+                ui.captures.confirm_trash.as_ref().map(|(a, _)| *a),
+                Some(id)
+            );
+            trash(&mut ui, id);
+            assert_eq!(ui.captures.entries.len(), before - 1);
+            assert!(ui.captures.confirm_trash.is_none());
+        }
+
+        // 2. Confirmation on: first click arms and keeps the row; second
+        // click removes it and disarms.
+        ui.settings.screenshots.confirm_delete = true;
+        assert!(confirm_delete(&ui));
         let before = ui.captures.entries.len();
         let id = ui.captures.entries[0].id();
-
-        // First click arms confirmation and keeps the row.
         trash(&mut ui, id);
         assert_eq!(ui.captures.entries.len(), before);
         assert_eq!(
             ui.captures.confirm_trash.as_ref().map(|(a, _)| *a),
             Some(id)
         );
-
-        // Second click on the same row removes it and disarms.
         trash(&mut ui, id);
         assert_eq!(ui.captures.entries.len(), before - 1);
         assert!(ui.captures.confirm_trash.is_none());
-    }
-
-    #[test]
-    fn thumb_cache_evicts_least_recently_used_without_clearing_map() {
-        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
-        let mut thumbs = ThumbCache::default();
-        for id in 0..MAX_THUMBS as u64 {
-            thumbs.insert(id, cache.rgba(2, 2, vec![255; 16]));
-        }
-        // Touch entry 0 so entry 1 becomes the least recently used.
-        assert!(thumbs.get(0).is_some());
-        thumbs.insert(MAX_THUMBS as u64, cache.rgba(2, 2, vec![255; 16]));
-        assert_eq!(thumbs.entries.len(), MAX_THUMBS);
-        assert!(thumbs.get(0).is_some(), "recently used entry survives");
-        assert!(thumbs.get(1).is_none(), "oldest untouched entry is evicted");
-        assert!(thumbs.get(MAX_THUMBS as u64).is_some());
-    }
-
-    #[cfg(hex_capture)]
-    #[test]
-    fn large_captures_list_virtualizes_rows_outside_viewport() {
-        use crate::rune_ui::{Pane, offscreen, scenes::portal_fixture, view};
-        use rune::Env;
-        use rune::text::TextSystem;
-
-        let mut ui = portal_fixture();
-        ui.settings.capture.enabled = true;
-        ui.settings.labs.screenshots = true;
-        ui.platform.scrawl = Some(crate::rune_ui::platform::ScrawlView::preview());
-        let mut pane = CapturesPane::fixture();
-        let now = crate::history::now_ms();
-        pane.entries = (0..400_u64)
-            .map(|i| {
-                Listed::Saved(CaptureEntry {
-                    id: i + 1,
-                    at_ms: now.saturating_sub(i * 1_000),
-                    kind: CaptureKind::Shot,
-                    file: PathBuf::from(format!("/tmp/shot-{i}.png")),
-                    size: [1920, 1080],
-                    duration_ms: 0,
-                    words: format!("Capture note {i}"),
-                    timed: Vec::new(),
-                })
-            })
-            .collect();
-        ui.captures = pane;
-        ui.pane = Pane::Annotate;
-
-        let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
-        let mut rt = offscreen::runtime(ui, view, (980.0, 760.0), Env::new(true, 2.0), text);
-        rt.settle_all();
-        rt.frame(0.0);
-
-        assert!(rt.find("capture1").is_some(), "top capture row is mounted");
-        assert!(
-            rt.find("capture400").is_none(),
-            "far offscreen capture rows are not built"
-        );
     }
 }

@@ -8,7 +8,7 @@
 //! Globe, macOS), and the persisted double-tap mode those need.
 
 use super::hotkeys::{ISO_SECTION_KEY_CODE, MICROPHONE_KEY_CODE};
-use super::{AppSettings, HotkeyBinding, HotkeyKey, MAX_EXTRA_DICTATION_SHORTCUTS};
+use super::{AppSettings, HotkeyBinding, HotkeyKey, HotkeySlot, MAX_EXTRA_DICTATION_SHORTCUTS};
 
 impl HotkeyKey {
     /// Menu, Pause, or Scroll Lock: keys that type nothing, which Labs ›
@@ -184,6 +184,22 @@ impl AppSettings {
         }
         if self.reset_shortcuts(HotkeyBinding::uses_microphone_key) {
             tracing::info!("reset microphone-key shortcuts: Labs › Microphone key alone is off");
+        }
+    }
+
+    /// Labs › Translate's saved shortcut is cleared when it shares a chord
+    /// with another active shortcut, so one chord never translates beside
+    /// another capture. Runs when the lab turns on and on load.
+    pub(crate) fn repair_translate_hotkey(&mut self) {
+        if !crate::labs::Feature::Translate.saved_on(self) {
+            return;
+        }
+        let Some(binding) = self.translate_hotkey.clone() else {
+            return;
+        };
+        if self.hotkey_in_use(HotkeySlot::Translate, &binding) {
+            tracing::warn!("cleared a translate shortcut that shares another shortcut");
+            self.translate_hotkey = None;
         }
     }
 
@@ -584,5 +600,34 @@ mod tests {
             assert_eq!(settings.screenshots.hotkey, with_control);
             assert_eq!(settings.raw_dictation_hotkey, Some(with_control));
         }
+    }
+
+    /// A custom cancel key (F13) is no repair's business: every load-time
+    /// repair leaves it, and its Labs toggle, alone.
+    #[test]
+    fn a_custom_cancel_key_survives_every_shortcut_repair() {
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+        let mut settings = AppSettings {
+            shortcut_mode: crate::dictation::ShortcutMode::Hold,
+            cancel_hotkey: custom.clone(),
+            ..Default::default()
+        };
+        settings.labs.cancel_any_mode = true;
+        settings.repair_section_key();
+        settings.repair_microphone_key();
+        settings.repair_mouse_shortcuts();
+        settings.repair_special_keys();
+        settings.repair_bare_primary_clicks();
+        settings.repair_extra_dictation_shortcuts();
+        settings.normalize_double_tap_settings();
+        assert_eq!(settings.cancel_hotkey, custom);
+        assert!(settings.labs.cancel_any_mode);
+        assert_eq!(settings.active_cancel_hotkey(), Some(&custom));
     }
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::meeting::generator::plain::{self, Shape};
 use crate::meeting::generator::{
     GeneratedChapter, GeneratedChapterLines, GeneratedNotes, GenerationError,
 };
@@ -38,9 +39,11 @@ unsafe extern "C" {
         instructions: *const c_char,
         prompt: *const c_char,
         temperature: f64,
+        user_initiated: bool,
         timeout_ms: u64,
         error: *mut *mut c_char,
     ) -> *mut c_char;
+    fn hex_apple_intelligence_prewarm(instructions: *const c_char);
     fn hex_apple_intelligence_free_string(string: *mut c_char);
 }
 
@@ -117,6 +120,12 @@ pub fn context_tokens() -> usize {
     usize::try_from(unsafe { hex_apple_intelligence_context_size() }).unwrap_or(0)
 }
 
+// Meeting calls use guided generation, which keeps Apple's default
+// guardrails even with the permissive setting; only plain-text answers get
+// the permissive ones. A refused guided call is therefore asked once more
+// for plain labeled lines (`meeting::generator::plain`) within the same
+// timeout, at utility priority (#4374).
+
 /// Generates a meeting title and short summary with guided generation.
 /// Blocks the calling thread for at most `timeout`; the bridge runs at
 /// utility priority.
@@ -125,7 +134,14 @@ pub fn generate_notes(
     prompt: &str,
     timeout: Duration,
 ) -> Result<GeneratedNotes, GenerationError> {
-    generate(instructions, prompt, false, timeout)
+    plain::after_refusal(
+        instructions,
+        timeout,
+        Shape::Notes,
+        |timeout| generate(instructions, prompt, false, timeout),
+        |instructions, timeout| plain_text(instructions, prompt, timeout),
+        plain::notes,
+    )
 }
 
 /// Generates only a meeting title, which needs far fewer output tokens.
@@ -134,7 +150,14 @@ pub fn generate_title(
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, GenerationError> {
-    generate(instructions, prompt, true, timeout).map(|notes| notes.title)
+    plain::after_refusal(
+        instructions,
+        timeout,
+        Shape::Title,
+        |timeout| generate(instructions, prompt, true, timeout).map(|notes| notes.title),
+        |instructions, timeout| plain_text(instructions, prompt, timeout),
+        plain::title,
+    )
 }
 
 /// Decides one live chapter pass over new transcript lines.
@@ -143,10 +166,21 @@ pub fn generate_chapter(
     prompt: &str,
     timeout: Duration,
 ) -> Result<GeneratedChapter, GenerationError> {
-    call(instructions, prompt, |instructions, prompt, error| {
-        // SAFETY: Both strings outlive the call and the bridge writes only `error`.
-        unsafe { hex_apple_intelligence_chapter(instructions, prompt, timeout_ms(timeout), error) }
-    })
+    plain::after_refusal(
+        instructions,
+        timeout,
+        Shape::Chapter,
+        |timeout| {
+            call(instructions, prompt, |instructions, prompt, error| {
+                // SAFETY: Both strings outlive the call and the bridge writes only `error`.
+                unsafe {
+                    hex_apple_intelligence_chapter(instructions, prompt, timeout_ms(timeout), error)
+                }
+            })
+        },
+        |instructions, timeout| plain_text(instructions, prompt, timeout),
+        plain::chapter,
+    )
 }
 
 /// The L numbers of the lines about the chapter after a boundary.
@@ -155,23 +189,58 @@ pub fn generate_chapter_lines(
     prompt: &str,
     timeout: Duration,
 ) -> Result<Vec<i64>, GenerationError> {
-    call(instructions, prompt, |instructions, prompt, error| {
-        // SAFETY: Both strings outlive the call and the bridge writes only `error`.
-        unsafe {
-            hex_apple_intelligence_chapter_lines(instructions, prompt, timeout_ms(timeout), error)
-        }
-    })
-    .map(|generated: GeneratedChapterLines| generated.lines)
+    plain::after_refusal(
+        instructions,
+        timeout,
+        Shape::ChapterLines,
+        |timeout| {
+            call(instructions, prompt, |instructions, prompt, error| {
+                // SAFETY: Both strings outlive the call and the bridge writes only `error`.
+                unsafe {
+                    hex_apple_intelligence_chapter_lines(
+                        instructions,
+                        prompt,
+                        timeout_ms(timeout),
+                        error,
+                    )
+                }
+            })
+            .map(|generated: GeneratedChapterLines| generated.lines)
+        },
+        |instructions, timeout| plain_text(instructions, prompt, timeout),
+        plain::chapter_lines,
+    )
+}
+
+/// A meeting call's plain-text retry: the cleanup's 0.2 temperature, at
+/// utility priority, since nobody waits on it to paste.
+fn plain_text(
+    instructions: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, GenerationError> {
+    text(instructions, prompt, 0.2, false, timeout)
 }
 
 /// One plain-text answer: no guided structure, so the caller judges the text
 /// itself. `temperature` varies the wording per call (the cleanup stays at
 /// 0.2; Labs › Neutral voice asks for 0.7). Blocks the calling thread for at
-/// most `timeout`; the bridge runs at utility priority.
+/// most `timeout`; the bridge runs at user-initiated priority, since the
+/// person is waiting to paste the dictation.
 pub fn generate_text(
     instructions: &str,
     prompt: &str,
     temperature: f64,
+    timeout: Duration,
+) -> Result<String, GenerationError> {
+    text(instructions, prompt, temperature, true, timeout)
+}
+
+fn text(
+    instructions: &str,
+    prompt: &str,
+    temperature: f64,
+    user_initiated: bool,
     timeout: Duration,
 ) -> Result<String, GenerationError> {
     call(instructions, prompt, |instructions, prompt, error| {
@@ -181,12 +250,24 @@ pub fn generate_text(
                 instructions,
                 prompt,
                 temperature,
+                user_initiated,
                 timeout_ms(timeout),
                 error,
             )
         }
     })
     .map(|generated: GeneratedText| generated.text)
+}
+
+/// Asks the system to load the on-device model with `instructions` in the
+/// background, so a pass soon after finds it loaded. Returns at once; the
+/// model stays loaded for only a few seconds after each prewarm.
+pub fn prewarm(instructions: &str) {
+    let Ok(instructions) = CString::new(instructions) else {
+        return;
+    };
+    // SAFETY: The string outlives the call, which copies it before returning.
+    unsafe { hex_apple_intelligence_prewarm(instructions.as_ptr()) }
 }
 
 fn timeout_ms(timeout: Duration) -> u64 {

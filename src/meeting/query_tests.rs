@@ -26,6 +26,7 @@ fn list(library: &Library, include_in_progress: bool) -> String {
                 query: None,
                 limit: 20,
                 include_in_progress,
+                tag: None,
             },
             NOW,
         )
@@ -44,6 +45,7 @@ fn search(query: &str, fuzzy: bool) -> String {
                 fuzzy,
                 include_in_progress: true,
                 vocabulary: Vec::new(),
+                tag: None,
             },
             NOW,
         )
@@ -101,6 +103,7 @@ fn list_filters_by_title_and_time() {
                     query: title.map(Into::into),
                     limit: 20,
                     include_in_progress: true,
+                    tag: None,
                 },
                 NOW,
             )
@@ -164,6 +167,7 @@ fn ranked(query: &str) -> String {
                 fuzzy: true,
                 include_in_progress: true,
                 vocabulary: Vec::new(),
+                tag: None,
             },
             NOW,
         )
@@ -463,6 +467,30 @@ fn notes_are_read_and_their_absence_is_explicit() {
 }
 
 #[test]
+fn looking_up_one_meeting_loads_only_its_candidates() {
+    let library = library();
+    let cached = |library: &Library| library.cache.lock().unwrap().len();
+    let weekly = library.meeting(WEEKLY).unwrap();
+    assert_eq!(cached(&library), 1);
+    assert!(library.meeting("1799999999999-9999").is_err());
+    assert_eq!(cached(&library), 1);
+
+    // The broken folder shares this prefix but never resolves.
+    assert_eq!(library.meeting("1790001").unwrap().id, STANDUP);
+    assert_eq!(cached(&library), 2);
+    // Earlier lookups stay cached rather than reloading.
+    assert!(Arc::ptr_eq(&weekly, &library.meeting(WEEKLY).unwrap()));
+
+    // `Meeting` is not `Debug`, so `unwrap_err` would not compile here.
+    let ambiguous = library
+        .meeting("179000")
+        .err()
+        .expect("an ambiguous prefix is refused")
+        .to_string();
+    assert!(ambiguous.contains("matches 3 meetings"), "{ambiguous}");
+}
+
+#[test]
 fn a_held_lock_marks_the_meeting_in_progress() {
     let root = std::env::temp_dir().join(format!(
         "hex-meeting-query-{}-{}",
@@ -717,6 +745,8 @@ fn parses_times_offsets_and_words() {
     assert_eq!(soundex("dax"), soundex("dack"));
     assert_ne!(soundex("dax"), soundex("max"));
     assert_eq!(fold("Café DAX"), "cafe dax");
+    // Non-ASCII still lowercases, then drops accents and compatibility forms.
+    assert_eq!(fold("ÉCOLE Ｋｅｙ ﬁle Ångström"), "ecole key file angstrom");
     assert_eq!(edit_distance("cron", "corn", 1), Some(1));
     assert_eq!(edit_distance("cron", "crane", 1), None);
 }
@@ -916,11 +946,15 @@ fn imported_meetings_render_speaker_consistently_across_export_query_chapters_an
             summary: "Intro notes.".into(),
             start_ms: 0,
         }],
+        tags: Vec::new(),
         chapters_refined: true,
         retention_applies: false,
         audio_removed_at_ms: None,
+        transcript_language: None,
         imported: true,
         speakers: Default::default(),
+        diarizer_version: None,
+        warnings: Vec::new(),
     };
     let entries = vec![
         TranscriptEntry {
@@ -1026,6 +1060,7 @@ fn imported_meetings_render_speaker_consistently_across_export_query_chapters_an
                 fuzzy: false,
                 include_in_progress: true,
                 vocabulary: Vec::new(),
+                tag: None,
             },
             NOW,
         )

@@ -48,9 +48,10 @@ each page's title lined up with its cards' leading edge. An iPhone (compact widt
   switch while it's on: its list, then the **Word replacements** and **Words file** rows,
   and **Undo last import** while an import can still be undone; see
   [dictation.md](dictation.md#word-replacements-and-hex-words-files-settings--dictation--custom-vocabulary));
-  then the speech model. Local models are the default. iPhones with enough memory offer
-  English and Multilingual. Choosing ChatGPT shows account sign-in and sends finished
-  recordings to ChatGPT. Keep mic warm and Microphone follow the model picker.
+  and last Speech model in keyboard, then **Model**: **English** (the
+  default) or **Multilingual** (`SpeechModelChoice`, from Experiments until 2026-11-24, on
+  iPhones with 6 GB or more), with what the picked one means and its status below,
+  Keep mic warm and Microphone.
 - **Keyboard:** Keyboard, **Full** (the default) or **Dictation bar** (stored
   as `FullKeyboardSettings.isEnabled`, App Group key `experiments.fullKeyboard`
   from when the full keyboard was an experiment: unset or true is Full, false
@@ -66,20 +67,33 @@ each page's title lined up with its cards' leading edge. An iPhone (compact widt
   default until you choose, Medium or Strong; choosing one plays a key tick at it), Emoji key,
   Emoji suggestions (Full only; the strip's emoji, with or without the key) and Clear emoji
   history while either is on, which asks first; and a field to try the keyboard in.
-- **Privacy:** local typing data and the ChatGPT dictation exception, Learn how I type (what it
+- **Privacy:** "Everything stays on this iPhone", Learn how I type (what it
   learned below the switch), and under **Advanced**, Record typing logs (off
   by default) with its Typing logs viewer while it's on; last, under **Feedback**, what
   Send feedback sends and when (only in a build with a report key).
-- **Labs**, in four groups: **Dictation**: Two-language dictation, Voice isolation and Clean up with Apple Intelligence;
+- **Labs**, in five groups: **Dictation**: While dictating, Two-language dictation, Show what goes in,
+  Live words from the speech model, Voice isolation and Clean up with Apple Intelligence;
+  **Output**: Signature (below the switch while it's on, its one line, at most 200 characters,
+  empty appending nothing; on, every normal dictation in the app and in the keyboard ends with
+  it on a line of its own, and one it already ends with is not added twice);
   **Languages**: Hinglish (Hindi in Latin letters), Greeklish (Greek in Latin letters),
-  Korean keyboard (두벌식), Swipe typing in more languages and German spatial autocorrect
+  Korean keyboard (두벌식), Swipe typing in more languages (on until turned off) and German spatial autocorrect
   (greyed, its value kept, unless Autocorrect and Spatial autocorrect are on); **Keyboard
-  layout**: Comma and period keys, Dvorak punctuation keys, Quick accents, ABC under the
+  layout**: Tools in the bar, Comma and period keys, Punctuation on the period key, Dvorak
+  punctuation keys, Quick accents, ABC under the
   emoji key, Key colors (its Color menu below the switch while it's on) and Join the
   keyboard when unfolded (only on a foldable iPhone, `FullKeyboardView.isFoldable`);
-  **Typing**: Adaptive touch (its status and Reset touch learning below the switch),
-  Two-thumb selection, Delete swiped words letter by letter, Hide word suggestions, Emoji
-  shortcodes and Learn each language separately. 21 switches, 20 on an iPhone that doesn't fold.
+  **Typing**: Smart context autocorrect (on until turned off on 6 GB+ iPhones, where the app
+  auto-downloads its typing model over Wi-Fi; below it while it is on, or while its model is
+  on the iPhone: where the model stands and Download, Cancel, Try again or Remove; greyed,
+  with "Needs an iPhone with 6 GB of memory", where it can't run), Adaptive touch (on until
+  turned off; below it while it is on, its status, Shift key targets — on until turned off —
+  and Reset touch learning), Two-thumb selection, Trackpad haptics (on until turned off),
+  Steadier key haptics (on until turned off), Delete swiped words letter by letter, Hide word
+  suggestions, Emoji shortcodes and Learn each language separately. Six Labs switches are on
+  until turned off for new/unset users while preserving any explicit stored off choice:
+  Adaptive touch, Shift key targets, Smart context autocorrect, Swipe typing in more
+  languages, Trackpad haptics, and Steadier key haptics.
   Last, **Send feedback**, for testers to say how an experiment went (only with a report key).
 
 Simulator scenes: `--snap-state settings-home` (ready), `settings-whats-new` (Home with What's new open), `setup` (keyboard
@@ -92,7 +106,8 @@ dictation and no keyboard limit, so nothing downloads),
 Dictation › Model with that model picked and its download in that state; waiting wants
 `--simulate-cellular`, which makes Hex read the connection as off Wi-Fi). Each settings scene writes
 its page's switches to the App Group: off by default, on with `-on`; switches that are
-on by default (Spatial autocorrect, Swipe typing, Emoji key, Emoji suggestions) stay on.
+on by default (Spatial autocorrect, Swipe typing, Emoji key, Emoji suggestions) stay on,
+except the default-on Labs switches, written off without `-on` so Labs renders as before.
 `-end` starts the page scrolled to the bottom. `settings-privacy-confirm`
 opens Record typing logs' consent dialog. `--experiment-keyboard-themes` turns
 Key colors on, and `--keyboard-theme automatic|black|white|navy|forest|ember|burgundy`

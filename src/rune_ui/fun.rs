@@ -9,6 +9,7 @@
 //! host (`PlatformState::{hex_microphone, tuning, demo}`, `PlatformRequest::
 //! {SetTuning, HexMicrophoneDemo}`).
 
+use crate::rune_ui::lists::row_button;
 use rune::{El, LineCap, Shape, canvas, col, row, text};
 
 use super::Ui;
@@ -25,8 +26,10 @@ use crate::audio::hex_microphone::{
 use crate::audio::voice_filter::{DictationSpan, VoiceFilterMode};
 use crate::desktop::i18n::{tr, tr_fill};
 
-const SLIDER_WIDTH: f32 = 300.0;
+pub(super) const SLIDER_WIDTH: f32 = 300.0;
 const WAVE_HEIGHT: f32 = 28.0;
+/// A track's name and, for Original, its play button.
+const TRACK_LABEL_W: f32 = 84.0;
 
 /// A tunable of the live filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +221,7 @@ fn tunable(ui: &Ui, p: Paint, which: Tunable, label: &str) -> El {
         label,
         position,
         display,
-        SLIDER_WIDTH,
+        tune!(p, slider_w, SLIDER_WIDTH),
         move |ui, position, done| {
             // Strength is a setting; the per-mode values live with the filter.
             set_tuning(
@@ -255,7 +258,7 @@ pub(super) fn driver_installed(ui: &Ui) -> bool {
 }
 
 pub(super) fn pane(ui: &Ui, p: Paint) -> El {
-    let mut content = page("content");
+    let mut content = page(p, "content");
     if uninstall_only() {
         content = content.child(card(p, "fun-hex-microphone", vec![uninstall_row(ui, p)]));
     } else {
@@ -264,14 +267,29 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> El {
         } else {
             source_row(ui, p)
         };
+        let ready = ui
+            .platform
+            .hex_microphone
+            .as_ref()
+            .is_some_and(|mic| mic.driver_loaded);
         content = content
+            .child(card(p, "fun-hex-microphone", vec![setup]))
             .child(super::controls::section(
                 p,
                 "effect",
-                tr("What callers hear"),
-                vec![effect_grid(ui, p), try_it(ui, p)],
-            ))
-            .child(card(p, "fun-hex-microphone", vec![setup]));
+                if ready {
+                    tr("What callers hear")
+                } else {
+                    tr("Try it")
+                },
+                // One row, so no rule parts the effects from their preview.
+                vec![
+                    col()
+                        .key("effects-and-preview")
+                        .child(effect_grid(ui, p))
+                        .child(try_it(ui, p)),
+                ],
+            ));
         if ui.platform.tuning.mode != VoiceFilterMode::Normal {
             content = content.child(super::general::disclosure_toggle(
                 ui,
@@ -284,12 +302,15 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> El {
             }
         }
     }
-    super::scroll_body(p.k, "fun-scroll", content)
+    super::settings_body(p, "fun-scroll", content)
 }
 
 fn effect_grid(ui: &Ui, p: Paint) -> El {
     let c = &p.k.c;
-    let mut grid = row().key("fun-mode").gap(8.0).flex_wrap();
+    let mut grid = row()
+        .key("fun-mode")
+        .gap(tune!(p, effect_gap, 8.0))
+        .flex_wrap();
     for mode in VoiceFilterMode::ALL {
         let label = mode_label(mode);
         let applied = ui.platform.tuning.mode == mode;
@@ -306,20 +327,25 @@ fn effect_grid(ui: &Ui, p: Paint) -> El {
             .checked(applied)
             .grow(1.0)
             .shrink()
-            .px(10.0)
-            .min_h(36.0)
-            .gap(6.0)
+            .px(tune!(p, effect_pad, 12.0))
+            .min_h(tune!(p, effect_h, METRICS.row_h))
+            .gap(8.0)
             .center_y()
             .focusable(true)
             .focus_ring(2.0, 0.0, c.border_focus)
             .hover(c.hover)
             .press(c.pressed)
-            .radius(p.k.radius.md)
+            .radius(tune!(p, effect_radius, corner, p.k.radius.md))
             .on_press(move |ui: &mut Ui| set_tuning(ui, |cfg| cfg.mode = mode, true))
             .child(
                 text(label)
                     .key("name")
-                    .font(p.k.ty.ui)
+                    .font(tune!(
+                        p,
+                        effect_font,
+                        row_type,
+                        if applied { p.strong() } else { p.row_title() }
+                    ))
                     .color(p.text())
                     .wrap(),
             );
@@ -332,13 +358,13 @@ fn effect_grid(ui: &Ui, p: Paint) -> El {
         }
         let mut tile = row()
             .key(mode.id())
-            .min_w(180.0)
+            .w(tune!(p, effect_w, 180.0))
+            .min_w(tune!(p, effect_w, 180.0))
             .grow(1.0)
             .center_y()
-            .pr(4.0)
-            .border(p.hair, if applied { p.accent() } else { c.border_weak })
-            .radius(p.k.radius.md)
-            .fill(if applied { c.layer_01 } else { c.bg_base })
+            .pr(8.0)
+            .radius(tune!(p, effect_radius, corner, p.k.radius.md))
+            .fill(if applied { p.selection() } else { c.bg_base })
             .child(choice);
         if ui.platform.demo.is_some() {
             let action = if playing { tr("Stop") } else { tr("Play") };
@@ -347,8 +373,9 @@ fn effect_grid(ui: &Ui, p: Paint) -> El {
             } else {
                 &super::controls::PLAY
             })
-            .variant(rune_kit::IconButtonVariant::Neutral)
+            .variant(rune_kit::IconButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Regular)
+            .help(format!("{action}: {label}"))
             .label(format!("{action}: {label}"))
             .on_press(move |ui: &mut Ui| {
                 ask_demo(
@@ -366,7 +393,10 @@ fn effect_grid(ui: &Ui, p: Paint) -> El {
         }
         grid = grid.child(tile);
     }
-    col().key("effects").px(METRICS.row_px).py(12.0).gap(12.0)
+    let effects = col().key("effects");
+    #[cfg(hex_live_knobs)]
+    let effects = effects.data(super::knobs::Part::Effects);
+    effects.px(tune!(p, row_px, METRICS.row_px)).py(tune!(p, effect_pad, 12.0)).gap(tune!(p, effect_pad, 12.0))
         .child(text(tr("Select an effect for dictation. Play previews it without changing your call. Your voice sounds normal between dictations.")).key("description").font(DESCRIPTION).color(p.muted()).wrap()).child(grid)
 }
 
@@ -385,13 +415,13 @@ fn tuning_card(ui: &Ui, p: Paint) -> El {
     };
     let mut tuning = col()
         .key("tuning")
-        .px(METRICS.row_px)
-        .py(10.0)
-        .gap(12.0)
+        .px(tune!(p, row_px, METRICS.row_px))
+        .py(tune!(p, adjust_pad, 10.0))
+        .gap(tune!(p, adjust_gap, 12.0))
         .child(
             row()
                 .key("mode-heading")
-                .gap(16.0)
+                .gap(tune!(p, slider_gap, 16.0))
                 .center_y()
                 .justify_between()
                 .child(
@@ -422,7 +452,7 @@ fn tuning_card(ui: &Ui, p: Paint) -> El {
         tuning = tuning.child(
             row()
                 .key("sliders")
-                .gap(16.0)
+                .gap(tune!(p, slider_gap, 16.0))
                 .flex_wrap()
                 .child(tunable(ui, p, primary, primary_label))
                 .child(tunable(ui, p, Tunable::Strength, tr("Effect strength"))),
@@ -432,7 +462,7 @@ fn tuning_card(ui: &Ui, p: Paint) -> El {
         tuning = tuning.child(
             row()
                 .key("muffled-sliders")
-                .gap(16.0)
+                .gap(tune!(p, slider_gap, 16.0))
                 .flex_wrap()
                 .child(tunable(ui, p, Tunable::MuffledRoom, tr("Room")))
                 .child(tunable(ui, p, Tunable::MuffledLevel, tr("Level"))),
@@ -466,7 +496,7 @@ fn uninstall_row(ui: &Ui, p: Paint) -> El {
     let control = if uninstalling {
         tone_tag(p, "state", tr("Uninstalling…"), Tone::Neutral)
     } else {
-        button(
+        row_button(
             p,
             "uninstall",
             tr("Uninstall"),
@@ -504,11 +534,15 @@ fn try_it(ui: &Ui, p: Paint) -> El {
                 .color(p.muted()),
         );
     };
-    let mut controls = row().key("demo-controls").gap(8.0).center_y();
+    let mut controls = row()
+        .key("demo-controls")
+        .gap(tune!(p, source_gap, 8.0))
+        .center_y();
     if demo.has_recording {
         controls = controls.child(segmented(
             p,
             "fun-demo-source",
+            tr("Source"),
             &[tr("Example"), tr("Your voice")],
             usize::from(demo.source == DemoSourceKind::Recording),
             |ui, index| {
@@ -529,37 +563,22 @@ fn try_it(ui: &Ui, p: Paint) -> El {
                 .color(p.text()),
         );
     }
-    let original = demo.playing == Some(DemoPlaybackTrack::You);
-    controls = controls.child(small_button(
-        p,
-        "fun-play-you",
-        if original {
-            tr("Stop")
-        } else {
-            tr("Play original")
-        },
-        move |ui, _| {
-            ask_demo(
-                ui,
-                if original {
-                    DemoRequest::StopPlayback
-                } else {
-                    DemoRequest::Play(DemoPlaybackTrack::You)
-                },
-            )
-        },
-    ));
-    let mut record = row().key("record").center_y().gap(8.0).child(
-        text(tr("Stays in memory"))
-            .key("memory")
-            .font(p.k.ty.small)
-            .color(p.muted()),
-    );
+    let mut record = row()
+        .key("record")
+        .center_y()
+        .gap(tune!(p, source_gap, 8.0))
+        .child(
+            text(tr("Stays in memory"))
+                .key("memory")
+                .font(p.k.ty.ui)
+                .color(p.muted()),
+        );
     if demo.is_recording {
         record = record.child(pulsing_dot(p.danger()));
     }
     let recording = demo.is_recording;
-    record = record.child(small_button(
+    // As tall as the Example / Your voice switch on the same line.
+    record = record.child(button(
         p,
         "fun-demo-record",
         if recording {
@@ -567,7 +586,8 @@ fn try_it(ui: &Ui, p: Paint) -> El {
         } else {
             tr("Record 5s")
         },
-        move |ui, _| {
+        ButtonKind::Secondary,
+        move |ui: &mut Ui, _| {
             ask_demo(
                 ui,
                 if recording {
@@ -578,17 +598,19 @@ fn try_it(ui: &Ui, p: Paint) -> El {
             )
         },
     ));
-    col()
-        .key("fun-try-it")
-        .px(METRICS.row_px)
-        .py(10.0)
-        .gap(10.0)
+    let preview = col().key("fun-try-it");
+    #[cfg(hex_live_knobs)]
+    let preview = preview.data(super::knobs::Part::Preview);
+    preview
+        .px(tune!(p, row_px, METRICS.row_px))
+        .py(tune!(p, preview_pad, 10.0))
+        .gap(tune!(p, preview_gap, 10.0))
         .child(
             row()
                 .key("sources")
                 .justify_between()
                 .center_y()
-                .gap(8.0)
+                .gap(tune!(p, source_gap, 8.0))
                 .flex_wrap()
                 .child(controls)
                 .child(record),
@@ -610,21 +632,61 @@ fn waveforms(p: Paint, demo: &DemoSnapshot, applied: VoiceFilterMode) -> El {
         demo.span.start_ms / 1000.0,
         demo.span.end_ms / 1000.0
     );
-    let track = |key: &str, label: &str, accent: bool, peaks: &[f32]| {
+    // Original plays from its own row, as each effect plays from its tile.
+    let original = demo.playing == Some(DemoPlaybackTrack::You);
+    // A quiet glyph, not a boxed button: the track is the thing, and the
+    // effects above already carry the page's play buttons.
+    let play_original = super::list_detail::quiet_action(
+        p,
+        "fun-play-you",
+        if original {
+            &rune_theme_opencode::icons::STOP
+        } else {
+            &super::controls::PLAY
+        },
+        None,
+        if original {
+            tr("Stop")
+        } else {
+            tr("Play original")
+        },
+        None,
+        move |ui: &mut Ui, _| {
+            ask_demo(
+                ui,
+                if original {
+                    DemoRequest::StopPlayback
+                } else {
+                    DemoRequest::Play(DemoPlaybackTrack::You)
+                },
+            )
+        },
+    );
+    let track = |key: &str, label: &str, accent: bool, peaks: &[f32], play: Option<El>| {
         row()
             .key(key)
             .gap(12.0)
             .center_y()
             .child(
-                text(label)
-                    .key("label")
-                    .font(if accent {
-                        p.k.ty.small_medium
-                    } else {
-                        p.k.ty.small
-                    })
-                    .color(if accent { p.accent() } else { p.faint() })
-                    .w(80.0),
+                row()
+                    .key("name")
+                    .w(TRACK_LABEL_W)
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        text(label)
+                            .key("label")
+                            .font(if accent {
+                                p.k.ty.small_medium
+                            } else {
+                                p.k.ty.small
+                            })
+                            .color(if accent { p.accent() } else { p.muted() })
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .children(play),
             )
             .child(
                 canvas(bars(p, peaks, &demo.span, demo.duration_ms, accent))
@@ -645,9 +707,9 @@ fn waveforms(p: Paint, demo: &DemoSnapshot, applied: VoiceFilterMode) -> El {
     .clamp(0.0, 1.0);
     let mut card = col()
         .key("fun-waveform")
-        .padding(12.0)
-        .gap(10.0)
-        .radius(p.k.radius.md)
+        .padding(tune!(p, wave_pad, 12.0))
+        .gap(tune!(p, preview_gap, 10.0))
+        .radius(tune!(p, wave_radius, corner, p.k.radius.md))
         .border(p.hair, c.border_weak)
         .fill(c.bg_base)
         .child(
@@ -675,11 +737,23 @@ fn waveforms(p: Paint, demo: &DemoSnapshot, applied: VoiceFilterMode) -> El {
                     text(format!("{:.1}s", demo.duration_ms as f64 / 1000.0))
                         .key("duration")
                         .font(p.k.ty.mono)
-                        .color(p.faint()),
+                        .color(p.muted()),
                 ),
         )
-        .child(track("you", tr("Original"), false, &demo.peaks_you))
-        .child(track("call", mode_label(effect), true, &demo.peaks_call));
+        .child(track(
+            "you",
+            tr("Original"),
+            false,
+            &demo.peaks_you,
+            Some(play_original),
+        ))
+        .child(track(
+            "call",
+            mode_label(effect),
+            true,
+            &demo.peaks_call,
+            None,
+        ));
     if active {
         card = card.child(
             rune_kit::Progress::new(Some(progress))
@@ -697,7 +771,7 @@ fn bars(p: Paint, peaks: &[f32], span: &DictationSpan, duration_ms: u32, accent:
     let (inside, outside) = if accent {
         (p.accent(), c.text_muted)
     } else {
-        (c.text_base, c.text_faint)
+        (c.text_base, c.text_muted)
     };
     let count = peaks.len().max(1);
     let width = count as f32 * 4.0;

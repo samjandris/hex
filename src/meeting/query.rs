@@ -15,8 +15,7 @@ use std::time::SystemTime;
 
 use color_eyre::eyre::{Result, eyre};
 use serde::de::DeserializeOwned;
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::char::{decompose_compatible, is_combining_mark};
 
 use super::transcript::{RollingLine, RollingView};
 use super::turn::{TurnOptions, coalesce_with_options};
@@ -278,6 +277,9 @@ pub struct Scan {
 }
 
 mod library;
+mod scope;
+pub use scope::SearchMatches;
+use scope::tagged;
 
 impl Library {
     pub fn list(&self, query: &ListQuery, now_ms: u64) -> Result<String> {
@@ -335,6 +337,7 @@ impl Library {
             .into_iter()
             .filter(|meeting| query.include_in_progress || !meeting.in_progress)
             .filter(|meeting| range.overlaps(meeting, now_ms))
+            .filter(|meeting| tagged(meeting, query.tag.as_deref()))
             .filter(|meeting| {
                 if words.is_empty() {
                     return true;
@@ -357,18 +360,7 @@ impl Library {
         if parsed.is_empty() {
             return Err(eyre!("The search query has no words."));
         }
-        let scan = self.scan()?;
-        let range = TimeRange::parse(query.since.as_deref(), query.until.as_deref(), now_ms)?;
-        let scope = match &query.meeting_id {
-            Some(id) => vec![self.meeting(id)?],
-            None => scan
-                .meetings
-                .iter()
-                .filter(|meeting| query.include_in_progress || !meeting.in_progress)
-                .filter(|meeting| range.overlaps(meeting, now_ms))
-                .cloned()
-                .collect(),
-        };
+        let (scan, scope) = self.search_scope(query, now_ms)?;
         let hits = rank(&scope, &parsed, query.fuzzy, &query.vocabulary);
         Ok(render_search(query, &parsed, &scope, &hits, &scan.skipped))
     }
@@ -643,7 +635,7 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
     } else {
         recovered_status(manifest.status, false, final_ready)
     };
-    let mut warnings = Vec::new();
+    let mut warnings = manifest.warnings.clone();
     let (source, mut entries) = if final_ready {
         (
             TranscriptSource::Final,
@@ -744,15 +736,18 @@ fn passages(manifest: &MeetingManifest, entries: &[TranscriptEntry]) -> Vec<Pass
 
 /// Lowercase without diacritics: `Café` -> `cafe`.
 pub fn fold(text: &str) -> String {
+    // ASCII has nothing to decompose; this is the common case for search.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut folded = String::with_capacity(text.len());
-    for character in text.chars() {
-        for lower in character.to_lowercase() {
-            folded.extend(
-                lower
-                    .nfkd()
-                    .filter(|character| !is_combining_mark(*character)),
-            );
-        }
+    for lower in text.chars().flat_map(char::to_lowercase) {
+        // Combining marks are dropped, so their canonical order never matters.
+        decompose_compatible(lower, |part| {
+            if !is_combining_mark(part) {
+                folded.push(part);
+            }
+        });
     }
     folded
 }
@@ -766,7 +761,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             let folded = fold(word);
             if !folded.is_empty() {
                 tokens.push(Token {
-                    stem: stem(&folded),
+                    stem: stem(folded),
                     start: begin,
                     end,
                 });
@@ -792,8 +787,9 @@ fn tokenize(text: &str) -> Vec<Token> {
 
 /// A light English stemmer: `scheduled`, `schedules`, and `scheduling` all
 /// become `schedul`; `recurring` and `recur` become `recur`.
-fn stem(word: &str) -> String {
-    let mut stem = word.to_string();
+/// An owned word is trimmed in place rather than copied.
+fn stem(word: impl Into<String>) -> String {
+    let mut stem = word.into();
     if stem.chars().count() <= 3 || stem.bytes().any(|byte| byte.is_ascii_digit()) {
         return stem;
     }
@@ -917,6 +913,8 @@ pub struct ListQuery {
     pub query: Option<String>,
     pub limit: usize,
     pub include_in_progress: bool,
+    /// Only meetings carrying this tag, ignoring case (Labs › Meeting tags).
+    pub tag: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -930,6 +928,8 @@ pub struct SearchQuery {
     pub include_in_progress: bool,
     /// Fuzzy search also finds these terms' likely mis-transcriptions.
     pub vocabulary: Vec<VocabularyEntry>,
+    /// Search only meetings carrying this tag, ignoring case.
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Default)]

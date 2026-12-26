@@ -21,6 +21,7 @@
 
 - [Hex](https://anoma.ly/hex/): what it is, every platform's install, and the demo
 - [Meetings](https://anoma.ly/hex/meetings/): meeting transcripts with no bot, where it runs, and how your agent reads them
+- [Annotate](https://anoma.ly/hex/annotate/): circle something on screen, say what's wrong, and send the capture to OpenCode or paste it into Claude Code, Codex, or Pi
 - [MCP](https://anoma.ly/hex/mcp): setup for OpenCode, Claude Code, Claude Desktop, and Cursor, and the five read-only tools
 - [Hex for Mac](https://anoma.ly/hex/mac): DMG and Homebrew install, the speech models, the shortcut, Meetings, Annotate, and Hex for iPhone
 - [Hex for Windows](https://anoma.ly/hex/windows): x64 and ARM64 installers, GPU and CPU transcription, the shortcut, Meetings over WASAPI loopback, and OpenCode in WSL
@@ -38,7 +39,7 @@
 ## Docs
 
 - [Transforms](https://anoma.ly/hex/docs/transforms.md): JavaScript and TypeScript in `~/.config/hex/hex.config.ts` that rewrites dictated text before it is pasted
-- [Managed settings](https://anoma.ly/hex/docs/admin.md): macOS configuration-profile keys that turn Meetings, Annotate, OpenCode processing, transforms, Labs, and updates off
+- [Managed settings](https://anoma.ly/hex/docs/admin.md): macOS configuration-profile keys and Windows HKLM policy values that turn Meetings, Annotate, OpenCode processing, transforms, Labs, and updates off
 - [CLI and transcripts](https://github.com/anomalyco/hex/blob/dev/docs/transcript-cli.md): `hex history`, `hex meetings list|show|chapters|search`, and `hex mcp --meetings-dir`
 - [Control CLI](https://github.com/anomalyco/hex/blob/dev/docs/cli.md): status, dictation, settings, models, and the local API
 - [Windows](https://github.com/anomalyco/hex/blob/dev/docs/windows.md) and [Linux](https://github.com/anomalyco/hex/blob/dev/docs/linux.md): each platform's setup and limits

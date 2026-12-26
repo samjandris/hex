@@ -6,7 +6,7 @@ with ALSA compatibility. Inference uses Vulkan when available and can fall back
 to the CPU. A GPU that hangs or fails while transcribing is remembered for
 its current driver, and Auto transcribes on the CPU on it until the driver
 changes. An integrated GPU slow enough to miss streaming deadlines is timed
-against the CPU once, and Auto keeps whichever is faster. General › Advanced ›
+against the CPU once, and Auto keeps whichever is faster. General ›
 **Speech engine** picks Auto, GPU, or CPU
 (`hex settings set transcription_device cpu`). The window still needs a Vulkan driver, even with CPU
 inference; `vulkan-icd-loader` alone is not a driver. Install a driver for your GPU
@@ -20,6 +20,10 @@ AVX2) can still build from source. Set `HEX_X86_BASELINE=ivybridge` and
 for `./scripts/install-linux.sh`; a missing flag fails the build with the full
 value. After switching between this build and a normal one, run
 `cargo clean -p transcribe-cpp-sys` first, so ggml is configured from scratch.
+For an older processor with SSE4.2 but no AVX (for example Westmere or
+Nehalem), set `HEX_X86_BASELINE=westmere` and
+`TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=OFF -DGGML_F16C=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF"`
+instead; that build only asks for SSE4.2 at startup.
 Such a build is slower on newer CPUs, is not an official release, and never
 self-updates, because every official artifact targets x86-64-v3 and would not
 start on that processor.
@@ -31,6 +35,21 @@ protocol (wlroots compositors, niri) and the desktop's RemoteDesktop portal
 elsewhere (KDE, GNOME). Shortcuts are general: the desktop's GlobalShortcuts portal when it has one, otherwise
 your desktop's own keybindings running `hex` commands (see
 [Shortcuts](#shortcuts)).
+
+With **Labs › Compositor shortcuts** on (`labs.compositor_shortcuts`, off by
+default), a Wayland compositor that advertises `xx_hotkey_manager_v1`
+(wayland-protocols' experimental `xx-hotkey-v1`; Hyprland 0.57 and newer)
+binds the shortcuts instead of the portal: Hex asks for exactly the keys
+Settings records, each as an unshifted keysym plus the modifiers, and the
+compositor answers `bound` or `denied` and then sends presses and releases.
+Settings shows a bound key as granted and a denied or revoked one as not
+granted; the compositor's reason goes to the log. The bindings live only as
+long as the listener's own Wayland connection, so stopping Hex releases every
+key and nothing is written to the compositor's config. Escape and mouse
+buttons stay unbound, as on the portal. Without the protocol, or with the lab
+off, the portal path above runs unchanged. Settings › Labs lists the card only
+where the compositor offers the protocol (or while it is on). The `xx-`
+namespace is experimental and will likely be renamed when it is stabilised.
 
 With **Labs › Live typing** on (`labs.live_typing`, off by default), a hotkey
 dictation's provisional words are an underlined input-method preedit in the
@@ -108,6 +127,9 @@ The window opens at 980×760 logical pixels and floats on tiling window
 managers with no window rule: it maps with its minimum size equal to its
 maximum, which sway, Hyprland, niri, and X11 managers such as i3 float, then
 drops the maximum so you can resize it down to 860×560 or up to any size.
+When the smallest connected screen can't fit 980×760 with room for a panel
+(a 1920×1080 screen at 1.6× is 1200×675), a closed window opens as large as
+fits that screen instead, never under 860×560.
 macOS and Windows open the same resizable window.
 
 Settings live in `settings.json` in Hex's data directory, the same file macOS
@@ -124,7 +146,10 @@ hex settings set sound_effects off   # every control command (docs/cli.md)
 journalctl --user -u hex.service # diagnostics of the supervised process
 ```
 
-`hex app` is the same as `hex`, `hex start` runs `hex app --hidden` in the
+When Labs › Remote dictation is on, `hex status` adds `Local model`,
+`Remote model`, and `Use remote` lines alongside the existing listener and
+meeting fields ([docs/cli.md](cli.md)). `hex app` is the same as `hex`,
+`hex start` runs `hex app --hidden` in the
 background and waits until Hex answers, and `hex stop` is the same as
 `hex quit`; older desktop and autostart entries keep working after an update
 replaces only the executable. `hex quit` and `hex restart` refuse while a
@@ -290,6 +315,10 @@ curl -fsSL https://anoma.ly/hex/files/install-linux.sh | sh -s -- uninstall
 ```
 
 or, with a saved copy of the installer, `sh install-linux.sh uninstall`.
+If you use Hex's GNOME keyboard shortcuts (GNOME 46 and older), first choose
+Settings › Desktop shortcuts › **Remove** so Hex takes its entries out of
+GNOME Settings › Keyboard › Custom Shortcuts; stopping Hex leaves them in
+place.
 
 ### Upgrading from 2.3.1
 
@@ -385,7 +414,8 @@ unmanaged development Hex instead; without one it forwards to the installed Hex.
 ## Dictate
 
 Hold **Alt-Space**, speak, then release. Double-tap the shortcut to keep
-recording, and press the same chord again to finish. **Shortcut mode** picks how the shortcut
+recording (a first press held 300 ms or longer is a hold, never the first
+tap), and press the same chord again to finish. **Shortcut mode** picks how the shortcut
 triggers: **Hold or double-tap** (the default), **Hold**, **Tap** (starts and
 stops with single presses), or **Double-tap** (waits for two complete taps,
 and needs a shortcut with a key).
@@ -411,11 +441,53 @@ only with accessibility turned on: launch them with
 `~/.config/chrome-flags.conf`), or run a screen reader. Without it, the
 application rule applies. Completed dictations are kept in History.
 
+Meetings reads a browser call's page the same way, from every window of the
+browser holding the microphone (found by process, since GNOME and KDE name no
+focused window and a call often runs behind another app). A call on a known
+site (Google Meet, Teams, Zoom on the web…) is then named after it and follows
+its own choice or the default, Always record included. When the pages can't be
+read (Chrome without `--force-renderer-accessibility`), a window title can
+still name a Google Meet call ("Meet - abc-defg-hij"; Chrome's English notes
+such as "Microphone recording" are left out). Other calls in such a browser
+are offered as a "Browser call" after 20 s, as before. A Flatpak or Snap
+browser's windows may not be found, since its accessibility connection can
+belong to its sandbox's proxy rather than the browser; its calls are offered
+the same way.
+
 **Turn off the mic when not dictating** (General) releases the microphone between dictations; it then opens
 on the shortcut press without pre-roll. **While dictating** can mute the default
 output through `wpctl` (PipeWire) or `pactl` (PulseAudio), or pause playing
 MPRIS media players over D-Bus, once the hold passes 300 ms, so shortcut chords
 and short taps never do; Hex restores only what it changed.
+General's **Microphone** list and `hex devices` name the sound server's
+microphones when `pactl` can list them (PipeWire's PulseAudio server or
+PulseAudio), since the sound server holds the cards and ALSA's own devices for
+them would not open. Hex opens ALSA's default device and moves its own stream
+to the microphone you picked. Without `pactl`, the list names ALSA's devices.
+A microphone saved earlier under an ALSA name stays chosen and opens as before.
+While a picked microphone won't open (or Hex's stream can't be moved to it),
+System default records and Hex keeps trying the picked one every few seconds,
+warning once rather than on every try.
+The same holds when no microphone is there at all: System default is retried
+every few seconds, and the formats it refuses are warned about once, then
+logged at debug while each try fails the same way.
+This needs ALSA's default device to go through the sound server
+(`pipewire-alsa`, or PulseAudio's ALSA plugin). Without it, ALSA's default is a
+sound card (the first one, unless ALSA's configuration names another), so
+neither a picked microphone nor System default records from the microphone
+named. Hex notices when the sound server lists none of its streams after an
+open; General lists the inputs again, and the **Microphone** row says so and
+suggests installing `pipewire-alsa`, then restarting Hex (#3970).
+A dictation whose microphone stops mid-recording keeps the audio heard before
+the loss, as on macOS and Windows: it is transcribed, kept in History and for
+Paste last dictation, and copied instead of pasted (never with Live typing or a
+YOLO Return), since whatever stopped the microphone may have moved focus. A
+press still under the hold threshold reopens the microphone for the same press,
+and one with nothing worth keeping fails as before (#3939).
+After **Transcribe again › Replace** or **Use this version** on the last
+dictation in History, Paste last dictation pastes the text History now shows,
+as on macOS and Windows (#4197).
+
 Cancelling shortcut capture preserves the old binding unless the new binding
 has already been saved; listening resumes only if it was previously running.
 
@@ -444,7 +516,7 @@ only. Pick that microphone in General's **Microphone** list, or make it the
 system's default input (for example with `wpctl set-default`), so nothing
 opens the headset's microphone.
 
-General › Advanced's Bluetooth option (`avoid_bluetooth_microphone`, on by
+General › Dictation's Bluetooth option (`avoid_bluetooth_microphone`, on by
 default) helps only part of the way:
 
 - It applies only while the microphone is **System default** and the default
@@ -472,8 +544,11 @@ AirPods stem media and noise-control gestures intact and capturing pre-press
 words from AirPods' hardware ring buffer on shortcut press. **System default**
 uses connected AirPods unless an external USB or FireWire microphone is the
 system default, and General › **Microphone** also lists `<Name> (AirPods Direct)`
-for explicit selection. Turning the lab off closes every socket and background
-worker immediately.
+for explicit selection. If the AirPods refuse, cancel, or time out a microphone
+start on every retry, Hex fails that start and routes dictation to the regular
+PipeWire input for the next two minutes (or until the AirPods reconnect), so
+dictation keeps working over the hands-free profile instead of failing every
+take. Turning the lab off closes every socket and background worker immediately.
 
 ## Shortcuts
 
@@ -499,10 +574,17 @@ dictation rules:
   install replaces it); if the portal still can't find it, restart the portal with
   `systemctl --user restart xdg-desktop-portal`. Run `hex service` directly:
   a setgid wrapper such as `newgrp`, once used to grant input-device access,
-  makes the portal refuse Hex. The desktop delivers the keys to Hex, not to the
-  focused application. On GNOME and KDE Plasma, new setups dictate with Ctrl+Alt+Space,
+  makes the portal refuse Hex. The desktop delivers the shortcut's key to Hex,
+  not to the focused application, but the modifiers you hold with it (Ctrl,
+  Alt, Shift, Super) still reach that application. On GNOME and KDE Plasma, new setups dictate with Ctrl+Alt+Space,
   because GNOME keeps Alt+Space for the window menu and Plasma for KRunner; Settings warns when a shortcut uses a key GNOME
-  keeps for itself. Keys you change in GNOME Settings › Keyboard work at once,
+  keeps for itself. Apps with a menu bar that Alt opens (Electron apps such as
+  VS Code or OpenCode desktop) see Alt pressed and released alone, move focus
+  to their menu, and the paste lands there instead of the text field, while
+  Hex still logs it as pasted (#3686, the same leak as Hyprland's below). If
+  that happens, record a dictation shortcut without Alt, such as
+  Ctrl+Shift+Space, and likewise for Paste last dictation (Ctrl+Alt+V by
+  default). Keys you change in GNOME Settings › Keyboard work at once,
   and Hex's Settings and `hex status --json` show them. Annotate's shortcut (F9
   by default) sits under the dictation shortcut in General. **Disable** (General or the tray) keeps Hex disabled
   across restarts until you enable it again. On GNOME, Disable also removes
@@ -581,16 +663,26 @@ into GNOME Settings › Keyboard › Custom Shortcuts with your shortcuts:
 dictation toggles), `hex paste-last`, `hex typed-text` while Transform typed
 text is on and its shortcut is bound, and `hex annotate toggle` while Annotate
 is on. Hex removes them while it's disabled and puts them back when you enable
-it; **Remove** takes them out for good. Keys you change in GNOME Settings stay.
-Hex never touches your other custom shortcuts.
+it; **Remove** takes them out for good. Quitting, restarting, or updating Hex
+leaves them in place (they do nothing while Hex isn't running), and Hex writes
+only entries that changed. Before uninstalling Hex, choose **Remove** so its
+entries don't stay behind. Keys you change in GNOME Settings stay. Hex never
+touches your other custom shortcuts.
 
-`hex dictation stop --print` stops the same way, then waits up to 60 s and
-writes the transcript to stdout instead of pasting it, after the same
-processing a paste gets. Only that command waits; the listener stops
-recording at once, so a following `start` isn't blocked. No speech exits 4
-and prints nothing; a failure, cancel, or timeout prints nothing, exits 1,
-and never pastes. History keeps the text as Printed, and Paste Last skips it.
-See `docs/cli.md`.
+If GNOME custom shortcuts stop firing while their commands still work from a
+terminal, and `journalctl --user` shows `gsd-media-keys` logging `Could not
+find accelerator for accel id`, GNOME's shortcut daemon is holding a stale
+key. Restart it with `pkill gsd-media-keys; systemctl --user start
+org.gnome.SettingsDaemon.MediaKeys.target`.
+
+`hex dictation stop --print` stops the same way, then waits for the
+transcript and writes it to stdout instead of pasting it, after the same
+processing a paste gets. Hex sets no fixed deadline for that wait, so a
+remote request may take as long as the provider needs. Only that command
+waits; the listener stops recording at once, so a following `start` isn't
+blocked. No speech exits 4 and prints nothing; a failure or cancel prints
+nothing, exits 1, and never pastes. History keeps the text as Printed, and
+Paste Last skips it. See `docs/cli.md`.
 
 The commands are safe to bind anywhere, including X11 beside the grabs. They
 talk to the running Hex and never start it: without one, or while Hex is
@@ -633,7 +725,9 @@ without the window open: a Rune overlay that is a layer-shell surface on
 Wayland and an override-redirect window on X11. On a Wayland compositor without
 layer-shell (GNOME), only the pill opens on XWayland, as that X11 window with an
 empty input shape on the primary monitor; the rest of Hex, including the window
-and portal shortcuts, stays on Wayland. It needs the window's event
+and portal shortcuts, stays on Wayland. With layer-shell the compositor places
+the pill on the focused monitor at each recording's start; on X11 it opens on
+the monitor under the pointer and follows it. It needs the window's event
 loop, so it is unavailable when the window cannot start (no display or GPU)
 and in `hex dictate`. **Recording indicator** places it at the top or bottom of the
 screen, or turns it off.
@@ -719,6 +813,77 @@ whenever a session starts, so reopening it per paste would pop up constantly.
   opt-in clipboard restore above, the opt-in call recording controls
   below, and the opt-in Annotate overlays below. Transcript text travels on stdin, not command-line
   arguments.
+- Labs › Read text from screen (`hex labs on local-ocr`, off by default) is
+  an opt-in exception: it captures only the focused window in memory as a
+  bounded JPEG (long edge 1280, no upscale, no temporary file or clipboard)
+  and runs local PP-OCRv6 OCR on this device without a picker, portal, or
+  full-screen fallback. X11 uses `_NET_ACTIVE_WINDOW` and `XGetImage`; Sway
+  1.12+ and compatible wlroots desktops (river, wayfire, labwc) use
+  foreign-toplevel and image-copy protocols; KDE uses KWin's
+  `org.kde.KWin.ScreenShot2` active-window method, declared in Hex's desktop
+  entry and preserved by launcher repair. GNOME on Wayland, Hyprland, niri,
+  older Sway, and unknown desktops return Unsupported. When the selected local
+  model reads prompts, the OCR text joins the 500-character prompt budget with
+  saved Vocabulary terms; it is recorded as `ocr_prompt` on the History entry
+  and never logged. OCR is strictly local-only: its text is never attached to
+  remote dictation requests, which carry only canonical hotwords and optional
+  Screenshot context. OCR failures fail open without blocking dictation. The
+  pinned OCR weights download on first use.
+- The Remote dictation dialog (from General's Remote dictation row) has a separate, default-off **Screenshot**
+  opt-in for one dictation, applied only when the selected remote model accepts
+  images (otherwise the request is audio-only). It captures only the focused window into
+  memory as a JPEG of at most 2 MiB, with a 1280-pixel long edge and the
+  attachment's two-second finish cap; no temporary file or clipboard entry
+  is produced, and no output/full-screen frame is captured. The user-approved
+  backend matrix is deliberately narrower than "Wayland": X11 uses
+  `_NET_ACTIVE_WINDOW` plus `XGetImage`; Sway 1.12+, river, wayfire, and labwc
+  use only their foreign-toplevel and image-copy protocols; KDE uses KWin's
+  `org.kde.KWin.ScreenShot2` active-window method.
+  Sway versions before 1.12 and compositors without those protocols return
+  Unsupported. GNOME on Wayland, Hyprland, niri, and unknown Wayland
+  desktops return Unsupported; GNOME's private Shell method is restricted to
+  trusted core components and can write a file or the clipboard, while the
+  generic portal has no non-interactive active-window target. None of these
+  paths opens a picker or falls back to a portal or a whole display. Any Empty,
+  Unsupported, PermissionDenied, TimedOut, or Failed result stops the remote
+  request instead of sending audio without the requested image. X11's and
+  Sway's backend budgets are 1.2 seconds and KDE's is 1.5 seconds, each below
+  the shared cap. Full Annotate captures use the remote backend only when
+  `remote_transcription.use_for.annotate` is on (and `DisableAnnotate` is
+  not set); when the selected model does not accept images they send
+  audio-only to the remote model, with no error and no silent local fallback.
+- Hotkey Remote Dictation always includes canonical Vocabulary terms pinned
+  at capture start from the active mode and shared Vocabulary; there is no
+  **Hotwords** switch. Linux has no Words on screen reader, so no screen terms
+  join. Local speech and Remote Dictation coexist: the language row and local
+  Speech model stay visible, and choosing a local model does not turn
+  `remote_transcription.use_for.dictation` off. Remote dictation skips Silero
+  VAD (keeping the pure-math LevelGate) and CleanupTagger; switching dictation
+  to remote parks the local engine to free VRAM and cancels in-flight local
+  preparation, while Meetings and `/streams` lazily reload it. Turning Labs ›
+  Remote dictation off returns all routing to local while preserving saved
+  remote settings. It does not change programmatic `/dictations` audio-only
+  hotwords.
+- KDE Plasma 6.7 authorizes that KWin method only for desktop entries that
+  declare `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`.
+  Packaged launchers and the direct installer's
+  `~/.local/share/applications/anomaly.hex.desktop` carry that declaration;
+  Hex's launcher repair preserves it too. Plasma 6.8 no longer requires the
+  declaration but remains compatible with it. The autostart entry does not
+  need it.
+
+  Automated coverage uses synthetic frames, pure dispatch/error-mapping tests,
+  and headless UI scenes. In one physical Sway live session, Remote Dictation
+  Screenshot captured an XWayland window's BGR888 shm frame and reached OpenCode
+  Console with HTTP 200, covering the packed 24-bit BGR888 decode path. The X11,
+  Sway, and KWin capture backends themselves predate Remote Dictation (from local
+  OCR); signed-in Remote Screenshot has not been re-verified end-to-end on KWin or
+  X11 on this branch, and macOS and Windows Remote Screenshot remain live-unverified
+  on this branch (see [windows.md](windows.md) for the earlier WGC-only Windows
+  frame check and its limits). Limits: KWin 6.8, other wlroots compositors,
+  HiDPI and multi-output, and GNOME on Wayland (Unsupported). Two windows with
+  the same `(app_id, title)` still fail closed without a request; GNOME Wayland
+  returns Unsupported without a request or portal prompt.
 - The overlay uses layer-shell. Without it (GNOME), only the HUD opens on
   XWayland as an override-redirect, click-through window that never takes
   focus. The meeting capsules take clicks, so there a call offer opens the
@@ -734,6 +899,12 @@ whenever a session starts, so reopening it per paste would pop up constantly.
   tap of it stops the recording). With neither, Settings reports that the HUD
   is unavailable rather than presenting a normal focus-taking window as an
   overlay.
+- With layer-shell, Annotate's capsule takes the keyboard only while its
+  Send to search is open, so typing filters the sessions there. It gives the
+  keyboard back once the search closes (Esc, or a click outside the capsule,
+  which that click only closes), a session is sent, the desktop moves the
+  keyboard elsewhere, or the capsule hides. The capsule's other states, and
+  the capsule on X11 or XWayland, never take the keyboard.
 - Shortcuts come from the GlobalShortcuts portal or from your own keybindings
   for the `hex` commands ([Shortcuts](#shortcuts)). Hex reads no input devices
   and needs no `input` group membership or other device permission. If the

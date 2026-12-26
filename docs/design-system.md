@@ -17,8 +17,44 @@ language:
   overlays follow the OS.
 
 The window follows OpenCode Desktop's layout: a deep-background sidebar and a
-raised, rounded content panel. Hex keeps its own information, sections, and
+raised, rounded content panel. A pane's header reads the same in every pane:
+the title (with a leading back button on a drill-in subpage), then search,
+filters, and actions at the end. A feature that is off shows its setup screen without that
+header: the setup's own icon, heading, and line name the pane, and its one
+button turns the feature on. Search settings (⌘K or Ctrl+K) lives in the
+sidebar, including during setup. A result names its destination and moves
+focus there without changing a setting; its row stays shaded for a moment,
+and a draft still saving keeps it from opening. One index
+([`find_popover/catalog.rs`](../src/rune_ui/find_popover/catalog.rs)) serves
+the popover and the sidebar: every row `copy_row` draws needs an entry with
+its title in the interface language, its English source, English keywords
+(former titles included), and the heading the row sits under.
+`scripts/check find_popover` renders every scene and fails when a row has no
+entry or its title or section drifts; a row of a feature that is off says so
+("Meetings is off") and leads to where it turns on. Labs › New settings
+layout (off by default, `labs.new_settings_window`) turns the button into a
+filled field as tall as the sidebar's items: typing replaces the
+navigation with results grouped by sidebar item, and labs stop at three before
+"Show all N labs". ⌘F (Ctrl+F) focuses the field, except in Labs, which keeps
+its own search; ⌘K still opens the popover. Results stay after a pick, the first
+Escape clears them, the next leaves the field. Pane search stays local: Labs
+and Annotations search from the header, while a list with a detail view
+keeps search over the list. Scroll bars rest hidden, whatever the system
+preference, and show while a body scrolls or the pointer is over it, so a
+pointer without a wheel still finds a thumb to drag. The Paste Last picker's
+list is the one exception: its scroll bar rests in view when the list
+overflows, so its length reads while ⌥⇧V is held. Hex keeps its own information, sections, and
 copy; the look comes from the kit.
+
+The screenshot and recording editor
+([`rune_ui/screenshot_thumbnail/editor/`](../src/rune_ui/screenshot_thumbnail/editor.rs))
+runs as a native Rune `WindowSpec` window with `Titlebar` and `ChromeInsets`
+clearance: macOS traffic lights sit at the top-left (`insets.leading`), Windows
+and Linux keep OS-native or Rune-drawn trailing caption controls
+(`insets.trailing`), row 1 of the still topbar and recording header clears both
+edges by 8 pt and exposes a `.window_drag()` header band (wrapped row 2 sits
+below the traffic-light band), and neither toolbar draws a duplicate close
+button.
 
 The dictation HUD ([`rune_hud.rs`](../src/rune_hud.rs)) is outside the
 system: Dot scope is a shader (`rune_hud.wgsl`) drawn
@@ -69,27 +105,109 @@ by a Rune overlay's compositor on every OS, hand-tuned in HUD Lab.
    non-token radii (`>= 3`), ad-hoc `TextStyle::new`, `.mono()`, and private
    `PADDING`/`MODAL_WIDTH`/`STATS_WIDTH` constants in `src/rune_ui/`.
 
+## Settings
+
+- **Group by the decision.** General starts with the shortcut, language
+  and speech model. The three copyable agent prompts come next, with
+  Install and Manage on the heading line. Audio groups the microphone
+  with playback during dictation. Put recognition options with Vocabulary
+  and startup options with Launch at login. History links back to its
+  retention control in General.
+- **Use tone to group rows.** `card_surface` sits on `surface_base` with
+  `border_muted` hairlines from edge to edge between rows. Save elevation for controls
+  and overlays. Labs gives a category the full column, with switches on
+  the same right edge and enabled options under their own switch.
+- **Leave room for the words.** A heading with actions takes the height of
+  the taller side, then the full label gap. Titles and descriptions can wrap.
+  Output stacks the preview below the example if the pair doesn't fit.
+  In History and Meetings the list yields space to the document.
+- **Keep navigation predictable.** Use `p.selection()` on the sidebar,
+  lists and filter chips. The kit's pressed overlay is one step stronger
+  than hover against each background, including the light sidebar. Give the
+  selected page a stronger label and an accent glyph. Labs participates in
+  the same arrow navigation as the other panes. Select on press, cancel an
+  outgoing recorder or confirmation, and give each scroll body its own key.
+  Labs follows What's new. Update messages appear above the version and
+  credit so the refresh button stays put without an empty status row.
+
+## Navigation
+
+### View switching & filtering
+
+These rules govern the `RefinedNavigation` (`Dev`-only) lab and all new
+panes until graduation.
+
+- **One control per job.** Never put a `SegmentedControl` in a pane header
+  to switch between content and settings (`Recordings | Settings`). Move
+  subordinate configuration behind a trailing `Settings` (or `Retention`)
+  button that drills into a subpage with a leading back button (`←`,
+  `Escape` returns). When a pane's list lives in unified `History` (such as
+  `Capture`), keep the pane settings-only with no header switch (`Capture`
+  is already settings-only on macOS; Linux and Windows join it under
+  `RefinedNavigation`).
+- **No stacked tab rows.** At most one horizontal filter or sub-view strip
+  per pane. Reuse the shared underline rail
+  (`controls::rail::underline_rail`: `28 pt` height, `2 pt` `text_accent`
+  bottom bar, `16 pt` horizontal scroll fade, `role="tablist"`) directly
+  beneath search or the pane header for fixed category/kind sets that stay
+  scannable at once, always including `All`. Show per-tab counts only when
+  volume matters (`History` kinds); omit counts on static category rails
+  (`Labs`). Keep orthogonal boolean filters (`Show enabled`) as a separate
+  toggle button in the header beside search (keeping its own count) rather
+  than a competing rail tab; in `Labs`, hide the category rail while
+  `Show enabled` is active (showing all enabled labs grouped by category and
+  restoring the selected category when toggled off). Reserve dropdowns and
+  menus for unbounded sets (such as user-created tags).
+- **Segmented controls stay local.** Reserve `SegmentedControl` for `2–5`
+  mutually exclusive inline setting values (e.g. `System | Light mode | Dark
+  mode`) and same-item lenses (`Cleaned | Raw`). Use
+  `SegmentedLook::recessed` (single-border recessed track + lifted pill, no
+  concentric double ring, never an active pill darker than its track).
+  Always supply an AccessKit `label` and build via `Paint::window_with`.
+- **Search stays uniform.** One filled search field
+  (`controls::search::FilledSearch`: `30 pt`, `r: 8`, borderless surface
+  fill, focus border, clear button when non-empty).
+- **Consistent rails and anchored split borders.** Pane title, underline
+  rail, section headings, card outer edges, `list_detail`, and `lists::split`
+  align to `page_edge` (`20 pt`). Non-empty split panes (`list_detail::body`
+  in `Normal`/`Compact` and `lists::split`) open with a full-width
+  `border_weak` top hairline (`split-top-rule`) so the vertical divider ends
+  in a crisp T-junction; omit that rule on empty states and settings views.
+- **Honest empty states.** When a list is empty because of an active filter
+  or search, name the active filter/search and offer a `Clear filters`
+  button.
+
 ## Spatial scale (4 pt base)
 
-Base 4 pt. Allowed steps: **2** (title to its description, row to row), **4, 8,
-12, 16, 24, 32, 48**. 6, 10, and 14 exist only as derived concentric capsule
-values and inside kit controls. Two rails per side govern the window: card edge
-(16) and text/control rail (32). Modals reuse the same rails.
+Base 4 pt. Allowed steps: **2** (title to its description, row to row), **4, 6,
+8, 10, 12, 16, 24, 32, 48**. Use 6 and 10 pt for intermediate gaps and padding.
+Reserve 14 pt for derived concentric capsule values and kit controls.
+The pane has one edge on each side: the pane title, section headings, cards,
+fields, and toolbar actions all sit `page_edge` (`20 pt`) in, with
+`heading_inset = 0` so headings stay flush with their cards. A heading with
+an action uses that same inset at both ends. A fold button or chip extends
+past its label so the words stay aligned even on hover. A sheet keeps its
+title, headings and footer on the 32 pt line too. A split list uses the
+search icon's inset (10) for the text inside its selection.
 
 | Token | Value | Use |
 |---|---:|---|
-| `METRICS.gutter` | 32 | Text rail: pane title, section labels, row text, modal titles and footers |
-| `METRICS.row_px` | 16 | Row inset inside cards; card edge = `gutter - row_px` (16) |
-| `METRICS.section_gap` | 24 | Between sections on a page |
-| `METRICS.label_gap` | 8 | Section label to its card |
-| `METRICS.header_h` | 52 | Pane header height |
-| `METRICS.row_h_compact` | 28 | Sidebar item, menu row |
-| `METRICS.row_h` | 48 | One-line setting row |
-| `METRICS.row_h_described` | 60 | Title + description setting row |
+| `page_edge` / `heading_inset` | 20 / 0 | Pane title, headings, cards, fields, and toolbar actions share one edge; headings stay flush with cards |
+| `METRICS.gutter` | 32 | `page_edge + row_px`; modal titles and footers |
+| `METRICS.row_px` / `edge()` | 16 | Row inset inside cards and the legacy page edge |
+| `section_gap` (`METRICS.section_gap + 4`) | 28 | Between sections on a page |
+| `label_gap` | 12 | Section label to its card |
+| `sidebar_v2::{WIDTH, ITEM_H}` | 220 / 36 | Sidebar width and navigation item height (radius 12, edge 10, inset 6) |
+| `pane_header` (`METRICS.header_h - 8`) | 48 | Pane header height, `pt: 8` |
+| `METRICS.row_h_compact` | 28 | Menu row |
+| `METRICS.row_h` | 44 | Minimum for a one-line setting |
+| `METRICS.row_h_described` | 60 | Minimum for a title and description or an agent prompt |
+| `METRICS.copy_tail` | 2 | Extra space below a title and description to centre the visible letters in the row |
+| `METRICS.value_bleed` | 8 | How far the value button extends beyond its chevron's alignment line |
 | `METRICS.item_h` | 52 | Two-line list item in split panes |
-| `METRICS.icon` / `icon_lead` | 16 / 28 | Leading icon and icon column in settings rows and list rows |
-| `METRICS.list_w` / `split_gap` | 320 / 12 | List + detail fixed list width and split gap |
-| `METRICS.detail_pad` | 24 | Detail card padding on all sides |
+| `METRICS.icon` / `icon_lead` | 16 / 28 | `p.row_icon` and `lists::lead_mark` centre icons and marks on the first title line |
+| `METRICS.list_w` / `reading_w` | 320 / 320 | Preferred list width and minimum text width in a reading pane |
+| `METRICS.detail_pad` | 24 | From the split rule to the detail text; the far side follows the page edge |
 | `METRICS.fact_label_w` | 120 | Fact label column width |
 | `METRICS.copy_w` | 280 | Centred empty-state and option copy width |
 | `ModalWidth::{Narrow, Medium, Wide}` | 460 / 560 / 640 | Sounds, Stats / Calls, Auto-send rules / Shortcut mode, Vocabulary |
@@ -110,36 +228,50 @@ the inner shape is free and takes its component's own token.
 | Shape | Radius | Token | Proof |
 |---|---:|---|---|
 | Badge, tone tag | 2 | `radius.xs` | |
-| Sidebar item, small button, value button | 4 | `radius.sm` | |
+| Small button, value button | 4 | `radius.sm` | |
+| Selected segment | 4 | `radius.sm` | Track `md` (6) − 2 pt groove on every edge |
+| Prompt hover and search result | 4 | `radius.sm` | Card or popover `lg` (8) − 4 pt inset |
 | Push button, select, text field, list row fill, error panel | 6 | `radius.md` | |
+| Sidebar item, sidebar Search field | 12 | `sidebar_v2::RADIUS` | Past the theme's largest (10), matching the design |
 | Card, detail card, window content panel, empty-state badge | 8 | `radius.lg` | Sits 16 inside the panel: free |
 | Modal, picker | 10 | `radius.xl` | Cards sit 16 inside: free, stay 8 |
 | Capsule shell (island, banner, panel, list, popover, toolbar, the recording pill at rest and open) | 14 | `CAPSULE.radius` | One silhouette: a capsule that opens changes its size, never its corners |
 | Capsule chip, inset 4 | 10 | `radius.xl` | `14 - 4` (compile-time assert) |
 | Capsule row, inset 6 | 8 | `radius.lg` | `14 - 6` (compile-time assert) |
 | Capsule push button, inset 8 | 6 | `radius.md` | `14 - 8` (compile-time assert) |
-| Dot, knob, switch | `h / 2` | pill | |
+| Switch track, thumb | 4, 2 | `Switch::web()` | 24 × 16 track, 12 × 12 thumb inset 2 pt |
+| Dot, knob | `h / 2` | pill | |
+
+Agent prompts have the same icon size, title weight and text column as the
+settings above them. Each is a two-line row. Its hover sits 4 pt inside the
+card and the dividers, so it needs only 12 pt of padding to put both icons
+on the usual 16 pt inset. Centre both icons on the whole prompt, even when
+the title wraps.
 
 ## Typography by role
 
-Six sizes: 22 (headline), 18 (display), 14, 13, 12, 11. Never place two styles of the same
+Seven sizes: 22 (headline), 18 (display), 15 (pane title), 14, 13, 12, 11. Never place two styles of the same
 size beside each other to make hierarchy; step size (13 over 12) or colour.
 Use `p.tabular(...)` (`'tnum' 1`) on any number that changes in place or
 stacks in a column; reserve `ty.mono` for code, paths, and commands only.
 
 | Role | Helper / Token | Colour |
 |---|---|---|
-| Pane title, modal title, kind detail title | `p.title()` (`ty.body_medium`, 14/500/21) | `text_base` |
+| Section heading | `p.section_label()` (`ty.ui_medium.lh(16)`, 13/530/16) | `text_muted` |
+| Kind detail title | `p.title()` (`ty.body_medium`, 14/500/21) | `text_base` |
 | Document title leading its own full-width column (meeting name) | `ld::card_heading` (`HEADLINE`, 22/600/28, tracking −0.3) | `text_base` |
-| User-content detail title, stat number | `p.display()` (`DISPLAY`, 18/600/24; `p.tabular` for stats) | `text_base` |
+| Pane title | `VIEW_TITLE` (15/610/20) | `text_base` |
+| Setup and modal titles, user-content detail title, stat number | `p.display()` (`DISPLAY`, 18/600/24; `p.tabular` for stats) | `text_base` |
 | Document body: transcript, summary | `p.k.ty.body` (14/400/21) | `text_base` |
-| Section label above a card, row value | `p.label()` (`ty.ui_medium` lh 16) | `text_muted` / `text_base` |
-| Heading inside a detail, list title, capsule title/primary row, button | `p.strong()` (`ty.ui_medium`, 13/530/20) | `text_base` |
-| Row title, sidebar item, capsule secondary row | `p.row_title()` (`ty.ui`, 13/440/20) | `text_base` / `text_muted` |
-| Description, note, detail meta, capsule detail/summary, empty hint | `p.description()` (`DESCRIPTION`, 12/440/16) | `text_muted` |
-| List item meta, sidebar footer, "Copied" hint | `p.meta()` (`ty.small`, 11/440/12) | `text_muted` / `text_faint` / `success` |
-| List time, transcript timestamp | `p.tabular(p.meta())` | `text_faint` |
-| Group label, speaker label, tag | `p.k.ty.small_medium` (11/530/12) | `text_faint` / `text_muted` / tone |
+| Row value | `p.label()` (`ty.ui_medium` lh 16) | `text_base` |
+| Heading inside a detail, capsule title/primary row, button | `p.strong()` (`ty.ui_medium`, 13/530/20) | `text_base` |
+| Sidebar item, selectable list title | `p.item_title(selected)` (13/440/20, 530 when selected) | `text_base` / `text_muted` |
+| Row title, capsule secondary row | `p.row_title()` (`ty.ui`, 13/440/20) | `text_base` / `text_muted` |
+| Setting or prompt description | `ty.text_xsmall` (12/400/18), same line height as a command | `text_muted` |
+| Note, detail meta, capsule detail/summary, empty hint | `p.description()` (`DESCRIPTION`, 12/440/16) | `text_muted` |
+| List item meta, sidebar footer, "Copied" hint | `p.meta()` (`ty.small`, 11/440/12) | `text_muted` / `success.fg` |
+| List time, transcript timestamp | `p.tabular(p.meta())` | `text_muted` |
+| Group label, speaker label, tag | `p.k.ty.small_medium` (11/530/12) | `text_muted` / tone |
 | Timer, elapsed time, countdown | `p.clock()` (`ty.ui_medium` + tnum) | `text_muted` |
 | Code, paths, commands | `p.k.ty.mono` (12/400/18) | `text_muted` / `text_faint` |
 
@@ -168,31 +300,37 @@ These live in [`rune_ui/controls.rs`](../src/rune_ui/controls.rs) and
 
 | Job | Piece |
 |---|---|
-| Settings page (the gutter and the rhythm between sections) | `page` (cards hang `row_px` past the gutter so row text sits on the title's edge) or `bare_page` (free-standing content on the gutter); their numbers are `METRICS`, the one set of layout tokens |
-| Settings card, titled card, a card whose label line carries a control | `card`, `section`, `section_with` (Advanced, a status, an add button) |
-| Settings row (title, description, control) | `setting_row`, `described_row`, `link_row` (a one-line link under the title, at the plain row height), `toggle_row`; a row that toggles shows `row_switch`; any other row pressed as a whole: `pressable_row` |
-| A few exclusive choices / a dropdown | `segmented`, `select` |
+| Settings page (the gutter and the rhythm between sections) | `page` (cards on the page's edge, labels `row_px` inside) or `bare_page` (free-standing content on the page's edge); their numbers are `METRICS`, the one set of layout tokens |
+| Settings card, titled group, or group with an action | `card`, `section`, `section_with` (also in sheets). Only the leading group of essentials can go without a heading. Keep settings visible. Reserve disclosures for instructions and fine adjustments. |
+| Settings row (title, description, control) | `setting_row`, `described_row`, `link_row`, `toggle_row`. A whole-row toggle uses `pressable_row` with `row_switch`. Use `p.row_icon` for a glyph and `lists::lead_mark` for a number, app icon or dot. Output and Annotate share `step_row` for numbered steps with an optional description and tag. |
+| A few exclusive choices / a dropdown | `segmented`, `select` (the value and a chevron, no field, in rows and modals alike) |
 | A value whose choices open in a sheet, not a menu | `sheet_button` (the value and a trailing chevron) |
-| Main, other, and destructive actions | `button(…, ButtonKind::{Primary, Secondary, Danger}, …)`; inside a row: `small_button`; icon only (with an accessible label): `icon_button` |
-| Modal shell, scrim, and transition | `modal_panel` (`ModalWidth`, title on the text rail, footer on the control rail) inside `modal_sheet` (`modal_transition` scale 0.96 + fade, `modal_scrim_transition`) |
+| Main, other, and destructive actions | `button(…, ButtonKind::{Primary, Secondary, Danger}, …)` in a pane header, a modal footer, or free-standing; inside a row: `lists::row_button` (24 pt, `ROW_CONTROL_H`, as tall as a row's select or value, so an action never stands taller than the choice beside it; `small_button` is its Secondary); icon only (with an accessible label): `icon_button` |
+| Modal shell, scrim, and transition | `modal_panel` (`ModalWidth`, title on the text rail, footer on the control rail) inside `modal_sheet` (`modal_transition` scale 0.96 + fade, `modal_scrim_transition`); a body that may outgrow a short window goes in `modal_scroll_body`, so the title and footer stay visible. For an action or status on the title line, pass `modal_header` to `modal_panel_under` |
 | Capsule destructive confirmation | `capsule_confirm` (no icon, title + detail on the 16 pt rail, Keep / Danger buttons at inset 8, hugs content) |
 | Shortcut keycaps | `keycaps` (Small keys in a recessed tray as tall as a recorder); one live key that sinks when pressed: `keycap` inside `key_tray`; the recorder is `settings::hotkey_control` |
 | Status (never clickable) | `tone_tag`; a live or recorded state: `status_dot` |
 | Short message under a control | `note` |
+| Wrapped text | Rune's pretty wrapping is on for every window (`rune::text::set_pretty_wrap`, set in `rune_ui::build` and `offscreen::runtime`), so no paragraph ends on a lone short word. Text cut with `max_lines` wraps greedily, so show a description whole where it fits; text that grows while it's read opts out with `wrap_greedy` |
 | Text entry saved when typing pauses | `text_field` |
-| Keyboard highlight in a search popover | `Highlight` |
-| List + detail (Commands, Meetings, History) | `list_detail`: `list_column` (search over the rows, on the title's edge, no divider) and `item` rows (no hover fill, time on the right, a hover action in its place via `row_action`), grouped by `group`; the selected item in `body`'s raised card with `card_header`, `card_title`, `meta_text`, `ghost_icon` actions, `card_scroll`, and `facts`; `empty_state` for nothing to show |
-| List + detail (Activity) | `split` with `list_row`, `group_label`, `detail_header`, `detail_title`, `section_label`, `fact` |
+| Keyboard highlight in a search popover, and the shade on the row a result opens | `Highlight`, `landing_shade` (through `copy_row`'s `.landing`) |
+| Reading panes (Meetings, History) | `list_detail::body` splits `list_column` and the document with a hairline. Put search over the list, aligned with the detail header. Group labels and row text start under the search icon. `row_end` reserves the width of hover actions that replace the timestamp. The document uses `card_header`, `card_title`, `meta_text`, `ghost_icon`, `card_scroll` and `facts`, or `empty_state` with no selection. |
+| List + detail (Activity, Modes) | `split` with a fixed-width list, `list_row`, `group_label`, `detail_header`, `detail_title`, `section_label`, `fact` |
 | Keyboard-selectable list (sidebar, list + detail, picker languages) | `source_list` around rows made with `list_row` or `source_item` |
 | Nothing to show, errors | `message`, `placeholder`, `error_panel` |
 | A permission's Allow / Allowed control | `permission_control`, `allowed` |
+| A feature's setup screen, shown until it is on (Meetings, Annotate) | `lists::setup_header` (icon badge, heading, one line), one `card` of the things worth deciding first, and the one Primary button that turns it on, in a `METRICS.setup_w` column centred in the pane, with no pane header above it |
 | Slider | `slider` |
 
 Pane-specific pieces stay in their pane module: the listener card and model
 cards in [`rune_ui/settings.rs`](../src/rune_ui/settings.rs) and
 [`rune_ui/picker.rs`](../src/rune_ui/picker.rs), the onboarding pieces in
-[`rune_ui/onboarding_kit`](../src/rune_ui/onboarding_kit.rs), and the capsules in
-[`rune_ui/meeting_capsules.rs`](../src/rune_ui/meeting_capsules.rs).
+[`rune_ui/onboarding_kit`](../src/rune_ui/onboarding_kit.rs), the capsules in
+[`rune_ui/meeting_capsules.rs`](../src/rune_ui/meeting_capsules.rs), and the Agent setup
+sheet's rows in [`rune_ui/agent_card/sheet.rs`](../src/rune_ui/agent_card/sheet.rs): each leads
+with its mark (an agent's own logo from `assets/icons/agents/`, drawn in `text_base` like any
+icon) in a 28 pt `bg_base` tile with a hair `border_muted`, radius `md`. Paths
+truncate in the middle to keep both the folder and the filename visible.
 `platform::Capabilities` decides which panes and rows exist on each OS; a
 missing capability omits the row instead of imitating it.
 
@@ -218,6 +356,61 @@ missing capability omits the row instead of imitating it.
   `macos_rune.rs`) follow the macOS title-case convention ("Check for
   Updates…", "Paste Last Dictation", "Stop & Transcribe").
 
+## Tune a local window
+
+To try the panel without starting the service or reading your settings,
+run `cargo run --features live-knobs -- app -- --scene mac-settings`.
+Use `mac-settings-rows` for the new layout; on macOS,
+`mac-settings-rows-knobs` is the same fixture with Capture (Screenshots
+and Annotate) available in the sidebar. To run the full app with a
+separate data folder on macOS:
+
+```sh
+HEX_APPLICATION_SUPPORT_DIR="$HOME/Library/Application Support/hex-dev" cargo run --features live-knobs -- app
+```
+
+In the settings window, press Control+Option+Command+K on macOS or
+Ctrl+Alt+Shift+K on Windows and Linux. At 1,200 pt or wider the panel docks
+on the right. Drag its left edge to resize it. In a narrower window it
+floats over Hex and you can drag its header. Resize Hex to switch between
+the two without losing edits. Try `--size 1320x760` after the scene name.
+
+Expand a group in the dock or choose one from the floating menu. Click the
+target to pick a row or heading directly. The floating panel moves out of
+the way while you pick. Pick the pane title for View heading or the gutter
+beside a card for View container. Window is available only in the panel.
+Search controls the sidebar search field and the input in the ⌘K palette.
+
+Expand **Groups** for the three spacing sliders. **Gap between groups** changes
+the space after each group. **Heading to group gap** changes the space
+between a section heading and its card. **Gap below view title** adjusts
+the inset below the fixed header. It moves the first heading, bare card,
+Labs filters or both columns of a reading pane. At zero the content starts
+at the header edge. Centered empty states have no top inset.
+Click the target and pick any of these gaps or a card edge.
+For example, pick the space between General and Shortcut. Picking the
+heading itself opens **Section headings** for its type, color and inset.
+
+In `mac-voice-filter`, pick an effect tile, the waveform or the Example /
+Your voice switch. Open Adjust effect before picking a slider. These controls
+change the layout while leaving the audio settings alone.
+
+In Meetings or History, pick a list item for List rows, or the search row
+or document for Reading panes. Pick an empty state’s badge to adjust its
+size and spacing. Pick a settings description for its type, color and gap,
+a row for its title and icon, or a push button for its size and corners.
+Controls labeled “Extra” add to each component’s own measurements.
+The same controls work with Labs › New settings layout on or off.
+
+Drag a slider or choose a token. Copy puts the current group’s values on
+the clipboard. Reset restores the group and Undo steps back through edits.
+Escape closes the panel; edits and presets last until the window state is
+discarded. They never write settings or change HUD Lab. Release builds
+and builds stamped with `HEX_BUILD_CHANNEL` omit the inspector.
+The `live-knobs` feature is opt-in and default CI omits it; run its
+feature-specific tests with
+`HEX_NO_AUDIO=1 cargo nextest run --locked --features live-knobs --bin hex knobs_preview`.
+
 ## Verification
 
 ```sh
@@ -226,12 +419,14 @@ cargo run -- app -- --list-scenes
 cargo run -- app -- --snap /tmp/hex-modes.png --scene modes
 cargo run -- app -- --snap /tmp/hex-modes-light.png --scene modes --theme light
 cargo run -- app -- --snap /tmp/hex-mac-settings.png --scene mac-settings
+cargo run -- app -- --snap /tmp/hex-find.png --scene mac-settings-search --size 860x560
+cargo run -- app -- --snap /tmp/hex-sidebar-search.png --scene mac-sidebar-search
 # Both themes of several scenes into one folder:
 OUT=/tmp/hex-snaps scripts/snap-set.sh modes mac-settings
 # Goldens (light and dark) and pane behavior:
 scripts/check rune_ui
 # After an intended visual change, rewrite the goldens (Linux only):
-HEX_UPDATE_GOLDENS=1 cargo test --locked --bin hex rune_ui
+HEX_UPDATE_GOLDENS=1 scripts/check rune_ui
 ```
 
 On a machine without a GPU, render on lavapipe with

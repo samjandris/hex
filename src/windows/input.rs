@@ -10,9 +10,9 @@ use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MAPVK_VK_TO_CHAR, MapVirtualKeyW, SendInput, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VkKeyScanW,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput,
+    VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU, VK_RETURN, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
@@ -29,13 +29,17 @@ use crate::dictation::ShortcutMode;
 mod activity;
 mod capsule;
 mod disposition;
+mod foreground;
+mod keys;
 mod modifier_chord;
 mod modifiers;
 mod rearm;
+mod screen_recording;
 mod watchdog;
 
 pub(crate) use self::activity::foreground_window;
 use self::disposition::Handled;
+pub(crate) use self::keys::{keycap_label, virtual_key};
 use self::modifiers::{LeftControl, ModifierState, SideDownTimes, key_down};
 
 /// The executable of the process that owns `window`.
@@ -217,6 +221,8 @@ pub enum HotkeyAction {
     ModelSwitch,
     /// Labs › Meeting shortcut: start or stop recording a meeting.
     Meeting,
+    /// Labs › Screen recording shortcut: toggles the standalone recording.
+    ScreenRecording,
     /// The Annotate key went down, and came up (`CaptureUp`).
     Capture,
     CaptureUp,
@@ -285,6 +291,9 @@ struct CallbackState {
     meeting: Option<WindowsHotkey>,
     meeting_vk: Option<u32>,
     meeting_down: bool,
+    /// Labs › Screen recording shortcut, while its Lab is on and it is bound.
+    screen_recording: Option<WindowsHotkey>,
+    screen_recording_state: screen_recording::State,
     annotate: Option<WindowsHotkey>,
     annotate_trigger_vk: Option<u32>,
     annotate_trigger_down: bool,
@@ -295,8 +304,7 @@ struct CallbackState {
     cancel_vk: Option<u32>,
     /// The cancel key went down while Hex held it; its release is ours too.
     cancel_down: bool,
-    /// Labs › Confirm long cancels: when the capture started, and a cancel
-    /// press waiting for its second.
+    /// When the capture started, and a cancel press waiting for its second.
     cancel_confirm: crate::dictation::cancel_confirm::CancelConfirm,
     modifiers: ModifierState,
     /// The same read with AltGr's synthesized Left Ctrl still counted, which
@@ -452,6 +460,7 @@ pub(crate) fn set_capture_inhibited(inhibited: bool) {
         // read as that release and be swallowed (#3253).
         state.model_switch_down = false;
         state.meeting_down = false;
+        state.screen_recording_state.reset();
         state.cancel_down = false;
         state.drawing_escape_down = false;
         state.mask_release = false;
@@ -514,8 +523,10 @@ impl WindowsHotkeyMonitor {
         second: Option<WindowsHotkey>,
         model_switch: Option<WindowsHotkey>,
         meeting: Option<WindowsHotkey>,
+        screen_recording: Option<WindowsHotkey>,
         annotate: Option<WindowsHotkey>,
         cancel: Option<WindowsHotkey>,
+        cancel_any_mode: bool,
         double_tap_enabled: bool,
         double_tap_only: bool,
         shortcut_mode: ShortcutMode,
@@ -535,6 +546,7 @@ impl WindowsHotkeyMonitor {
         let second_trigger_vk = chord_virtual_key(second.as_ref(), "Second dictation shortcut")?;
         let model_switch_vk = chord_virtual_key(model_switch.as_ref(), "Model switch shortcut")?;
         let meeting_vk = chord_virtual_key(meeting.as_ref(), "Meeting shortcut")?;
+        let screen_recording_state = screen_recording::State::new(screen_recording.as_ref())?;
         let annotate_trigger_vk = chord_virtual_key(annotate.as_ref(), "Annotate")?;
         let label = binding.label();
         let (event_sender, events) = mpsc::sync_channel(EVENT_CAPACITY);
@@ -563,6 +575,8 @@ impl WindowsHotkeyMonitor {
             meeting,
             meeting_vk,
             meeting_down: false,
+            screen_recording,
+            screen_recording_state,
             annotate,
             annotate_trigger_vk,
             annotate_trigger_down: false,
@@ -579,7 +593,11 @@ impl WindowsHotkeyMonitor {
             double_tap_enabled,
             double_tap_only,
             share_trigger,
-            capture: CaptureState::new(shortcut_mode == ShortcutMode::Toggle),
+            capture: {
+                let mut capture = CaptureState::new(shortcut_mode == ShortcutMode::Toggle);
+                capture.set_cancel_any_mode(cancel_any_mode);
+                capture
+            },
             dirty: false,
             mask_release: false,
         };
@@ -974,8 +992,9 @@ fn process_button(
                 state.mask_release = false;
             }
             // A dictation shortcut's modifiers are down and its key may
-            // follow: the HUD's GPU device and pipelines start on a thread
-            // now, so the HUD shows at once rather than after them (#1229).
+            // follow: the HUD's GPU device and Rune's pipelines start on a
+            // thread now, so the HUD shows sooner (#1229). The HUD's own
+            // painter is made on its first frame's device (#4322).
             if modifier_event
                 && is_down
                 && !state.capture.is_down()
@@ -989,10 +1008,7 @@ fn process_button(
                 .flatten()
                 .any(|binding| state.holds(binding))
             {
-                rune::warm_gpu_with(
-                    crate::rune_hud::Painter::FEATURES,
-                    crate::rune_hud::prepare_gpu,
-                );
+                rune::warm_gpu(crate::rune_hud::Painter::FEATURES);
             }
             if modifier_event && crate::capture_host::wants_input() {
                 report_modifiers(&state.modifiers);
@@ -1017,26 +1033,27 @@ fn process_button(
                 }
                 return Handled::own(Disposition::Suppress);
             }
-            // Toggle's cancel key discards the recording. Hex takes it only
-            // while a toggled capture records, and keeps its repeats and
-            // release, so the app in front never acts on it.
+            // Toggle's cancel key discards the recording, and Labs › Cancel
+            // in any mode takes it in every trigger mode. Hex takes it only
+            // while a capture records, and keeps its repeats and release, so
+            // the app in front never acts on it. A held capture matches it by
+            // its key alone, as the trigger's modifiers are still down.
             let cancel_event = state.cancel_vk == Some(vk)
                 && (state.cancel_down
                     || (is_down
                         && state.capture.wants_cancel()
-                        && state
-                            .cancel
-                            .as_ref()
-                            .is_some_and(|binding| state.holds(binding))));
+                        && (state.capture.cancel_by_key()
+                            || state
+                                .cancel
+                                .as_ref()
+                                .is_some_and(|binding| state.holds(binding)))));
             if cancel_event {
                 if is_down && !state.cancel_down {
                     state.cancel_down = true;
-                    // Labs › Confirm long cancels: a long capture's first
-                    // press asks and keeps recording.
-                    let cancels = state.cancel_confirm.press_with_notice(
-                        crate::labs::confirm_long_cancels(),
-                        std::time::Instant::now(),
-                    );
+                    // A long capture's first press asks and keeps recording.
+                    let cancels = state
+                        .cancel_confirm
+                        .press_with_notice(std::time::Instant::now());
                     if let Some(action) = cancels.then(|| state.capture.cancel()).flatten() {
                         watchdog::note_cancelled();
                         send_event(state, action, time);
@@ -1045,6 +1062,9 @@ fn process_button(
                     state.cancel_down = false;
                 }
                 return Handled::own(Disposition::Suppress);
+            }
+            if let Some(handled) = screen_recording::process(state, vk, is_down, is_up, time) {
+                return handled;
             }
             // Escape stops Annotate's drawing, never its recording, when no
             // dictation takes it.
@@ -1235,6 +1255,7 @@ fn send_event(state: &mut CallbackState, action: HotkeyAction, timestamp_ms: u32
         HotkeyAction::PasteLast
         | HotkeyAction::ModelSwitch
         | HotkeyAction::Meeting
+        | HotkeyAction::ScreenRecording
         | HotkeyAction::Capture
         | HotkeyAction::CaptureUp => {}
     }
@@ -1379,42 +1400,6 @@ const CAPTURE_NAMED_KEYS: [(u16, &str); 46] = [
     (0x6F, "num /"),
 ];
 
-/// The keycap for a saved key label: a punctuation key shows the character
-/// it types on the active layout now (`;`, `ù`), else its name (`Oem 3`).
-pub(crate) fn keycap_label(label: &str) -> String {
-    let name = label.to_ascii_lowercase();
-    CAPTURE_NAMED_KEYS
-        .into_iter()
-        .find(|&(_, named)| named == name && named.starts_with("oem "))
-        .and_then(|(vk, _)| {
-            // SAFETY: a pure lookup in this thread's keyboard layout.
-            let mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) };
-            char::from_u32(mapped & 0xFFFF)
-                .filter(|character| !character.is_control() && !character.is_whitespace())
-        })
-        .map_or_else(
-            || label.to_string(),
-            |character| character.to_uppercase().collect(),
-        )
-}
-
-/// The punctuation key that types `character` on the active layout, for a
-/// shortcut written with the character (`ctrl+;`).
-fn punctuation_key(character: char) -> Option<u32> {
-    let mut units = [0u16; 2];
-    let [unit] = character.encode_utf16(&mut units) else {
-        return None;
-    };
-    // SAFETY: a pure lookup in this thread's keyboard layout.
-    let scanned = unsafe { VkKeyScanW(*unit) };
-    let vk = scanned as u16 & 0xFF;
-    (scanned != -1
-        && CAPTURE_NAMED_KEYS
-            .iter()
-            .any(|&(named, name)| named == vk && name.starts_with("oem ")))
-    .then_some(u32::from(vk))
-}
-
 const MOUSE_KEYS: [(u16, &str); 5] = [
     (0x01, "mouse1"),
     (0x02, "mouse2"),
@@ -1422,58 +1407,6 @@ const MOUSE_KEYS: [(u16, &str); 5] = [
     (0x05, "mouse4"),
     (0x06, "mouse5"),
 ];
-
-pub(crate) fn virtual_key(key: &str) -> Result<u32> {
-    let normalized = key.trim().to_ascii_lowercase();
-    if let Some(number) = HotkeyKey::mouse_number(&normalized) {
-        return MOUSE_KEYS
-            .get(usize::from(number - 1))
-            .map(|&(vk, _)| u32::from(vk))
-            .ok_or_else(|| eyre!("Windows supports Mouse 1 through Mouse 5"));
-    }
-    if let Some((vk, _)) = CAPTURE_NAMED_KEYS
-        .into_iter()
-        .find(|&(_, name)| name == normalized)
-    {
-        return Ok(u32::from(vk));
-    }
-    let virtual_key = match normalized.as_str() {
-        "return" => u32::from(VK_RETURN),
-        "escape" => u32::from(VK_ESCAPE),
-        "num enter" => NUMPAD_ENTER,
-        name if HotkeyKey::caps_lock_name(name) => u32::from(VK_CAPITAL),
-        name if HotkeyKey::special_name(name) && name != "menu" && name != "pause" => 0x91,
-        "page_up" => 0x21,
-        "page_down" => 0x22,
-        _ => {
-            if let Some(number) = normalized
-                .strip_prefix('f')
-                .and_then(|number| number.parse::<u32>().ok())
-                .filter(|number| (1..=24).contains(number))
-            {
-                0x70 + number - 1
-            } else if let Some(character) = single_character(&normalized) {
-                if character.is_ascii_alphanumeric() {
-                    u32::from(character.to_ascii_uppercase() as u8)
-                } else if let Some(vk) = punctuation_key(character) {
-                    vk
-                } else {
-                    return Err(eyre!(
-                        "{key} isn't a key on the active Windows keyboard layout"
-                    ));
-                }
-            } else {
-                return Err(eyre!("unsupported Windows shortcut key: {key}"));
-            }
-        }
-    };
-    Ok(virtual_key)
-}
-
-fn single_character(name: &str) -> Option<char> {
-    let mut characters = name.chars();
-    characters.next().filter(|_| characters.next().is_none())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1564,6 +1497,8 @@ mod tests {
             meeting: None,
             meeting_vk: None,
             meeting_down: false,
+            screen_recording: None,
+            screen_recording_state: Default::default(),
             annotate: None,
             annotate_trigger_vk: None,
             annotate_trigger_down: false,
@@ -2561,6 +2496,66 @@ mod tests {
         assert_eq!(
             events.try_recv().map(|event| event.action),
             Ok(HotkeyAction::Finish)
+        );
+
+        CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+
+    #[test]
+    fn screen_recording_shortcut_fires_once_and_honors_suspension() {
+        let _state = state_lock();
+        let events = callback_state(ctrl_space(), false);
+        let key = u16::try_from(virtual_key("r").unwrap()).unwrap();
+        {
+            let mut guard = CALLBACK_STATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let state = guard.as_mut().expect("installed");
+            state.screen_recording = Some(WindowsHotkey {
+                key: Some("r".into()),
+                ..ctrl_space()
+            });
+            state.screen_recording_state =
+                screen_recording::State::new(state.screen_recording.as_ref())
+                    .expect("recording shortcut key");
+        }
+        let ctrl_held = |key: u16| key == VK_LCONTROL;
+
+        let press = process_button(u32::from(key), LeftControl::Other, true, 1_000, ctrl_held);
+        assert_eq!(press.disposition, Disposition::Suppress);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::ScreenRecording)
+        );
+        // Held repeats and the release are swallowed without toggling again.
+        let repeat = process_button(u32::from(key), LeftControl::Other, true, 1_100, ctrl_held);
+        assert_eq!(repeat.disposition, Disposition::Suppress);
+        assert!(events.try_recv().is_err());
+        let release = process_button(u32::from(key), LeftControl::Other, false, 1_200, ctrl_held);
+        assert_eq!(release.disposition, Disposition::Suppress);
+        assert!(events.try_recv().is_err());
+        // A fresh press toggles again.
+        let again = process_button(u32::from(key), LeftControl::Other, true, 1_300, ctrl_held);
+        assert_eq!(again.disposition, Disposition::Suppress);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::ScreenRecording)
+        );
+
+        // Suspension passes every key and forgets the held flag, so the next
+        // press after resume is a fresh toggle rather than a swallowed release.
+        set_capture_inhibited(true);
+        let suspended = process_button(u32::from(key), LeftControl::Other, false, 1_400, ctrl_held);
+        assert_eq!(suspended.disposition, Disposition::Pass);
+        set_capture_inhibited(false);
+        let resumed = process_button(u32::from(key), LeftControl::Other, true, 1_500, ctrl_held);
+        assert_eq!(resumed.disposition, Disposition::Suppress);
+        assert_eq!(
+            events.try_recv().map(|event| event.action),
+            Ok(HotkeyAction::ScreenRecording)
         );
 
         CALLBACK_STATE

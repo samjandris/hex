@@ -42,10 +42,9 @@ mod caps_lock_dictation;
 mod capture_host;
 #[cfg(hex_capture)]
 mod capture_zip;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod chatgpt;
 #[cfg(target_os = "macos")]
 mod codesign;
+mod console;
 mod continuation;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
 mod control;
@@ -75,6 +74,7 @@ mod meeting;
 mod microphone_activity;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod middle_mouse_dictation;
+mod models_dev;
 mod net;
 #[cfg(target_os = "macos")]
 mod parakeet;
@@ -87,6 +87,8 @@ mod policy;
 mod recognition;
 mod rune_hud;
 mod rune_ui;
+#[cfg(any(all(test, target_os = "linux"), all(target_os = "macos", hex_capture)))]
+mod screenshot_ocr;
 #[cfg(all(target_os = "macos", hex_capture))]
 mod screenshots;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -94,6 +96,7 @@ mod shortcut_pause;
 #[cfg(target_os = "macos")]
 mod suppression;
 mod transcription;
+mod translate;
 mod updater;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod voice_remote;
@@ -199,11 +202,18 @@ fn main() -> Result<()> {
         }) => return accessibility::probe::cli::run(arguments, Cli::command),
         _ => {}
     }
-    // A headless render (`hex app -- --snap …`) draws fixtures: no data
-    // folder, log, lock, or settings, so it never touches the user's Hex.
+    // A headless render (`hex app -- --snap …`) or a live scene preview draws
+    // fixtures: no data folder, log, lock, or settings, so it never touches the
+    // user's Hex. An interactive preview can start workers that resolve keyboard
+    // shortcuts, so publish the layout snapshot on the main thread before Rune
+    // starts, as the full app does; headless renders keep their own path.
     if let Some(Command::App { rune_args, .. }) = &cli.command
         && !rune_args.is_empty()
     {
+        #[cfg(target_os = "macos")]
+        if !rune::tooling::Args::parse_from(rune_args.clone()).headless() {
+            keyboard::initialize_layout()?;
+        }
         rune_ui::render_app(rune_args.clone()).run();
         return Ok(());
     }
@@ -411,6 +421,7 @@ fn main() -> Result<()> {
             model,
             warmups,
             runs,
+            bias,
         } => {
             let backend = match backend {
                 TranscriptionBenchmarkBackend::Onnx => transcription::benchmark::Backend::Onnx,
@@ -423,7 +434,7 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            transcription::benchmark::run(&manifest, warmups, runs, backend)
+            transcription::benchmark::run(&manifest, warmups, runs, backend, bias)
         }
     }
 }

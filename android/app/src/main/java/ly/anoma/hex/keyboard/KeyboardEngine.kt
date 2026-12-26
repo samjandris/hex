@@ -28,48 +28,6 @@ import ly.anoma.hex.typing.TypingModel
 import ly.anoma.hex.typing.TypingPreferences
 import ly.anoma.hex.typing.TypingWord
 
-/** What the engine shows: the keys' page and the strip's slots. */
-internal interface KeyboardSurface {
-    fun showPage(page: KeyboardPage)
-    /** The strip, in the typing model's order: what was typed first when it shows, then the fix or the
-     * likeliest word, then the rest. Next words after a space are [Suggestion.Kind.Next]. */
-    fun suggestions(slots: List<Suggestion>) = shown(Suggestion.place(slots))
-    /** The strip's slots as shown, left to right ([Suggestion.SLOTS], null for an empty one). */
-    fun shown(slots: List<Suggestion?>)
-    /** Offer Undo dictation, or stop offering it. */
-    fun undoDictation(shown: Boolean)
-    /** The strip's tools changed (Labs › Keyboard › Keyboard tools): Undo follows the last autocorrection. */
-    fun toolsChanged() {}
-}
-
-/** Whether a dictation may be joined to the text at the cursor. A signed dictation (Labs › Signature) joins
- * the text before it as usual, with its signature on a line of its own; the dictation after it starts on a
- * new line below that signature while the signed text is still right before the cursor, so it is never
- * lowercased or spaced onto the signature line. */
-internal class DictationContinuation {
-    /** The signed dictation's inserted text, while the next dictation still starts a line below it. */
-    private var signed: String? = null
-
-    /** How far back before the cursor to read to tell whether a signed dictation is still there. */
-    val reach get() = (signed?.length ?: 0) + 1
-
-    /** Whether the text before the cursor ([before], read back from its end) still ends with a signed
-     * dictation's text: the next dictation goes on a line below it, not on its line. The trailing space
-     * [insertion] may have added after the signed text is ignored. */
-    fun standalone(before: String?): Boolean {
-        val text = signed ?: return false
-        return before != null && (before.endsWith(text) || before.endsWith("$text "))
-    }
-
-    /** A dictation went in: [inserted] when a signature was appended, so the next one starts on a new line
-     * while that text stays before the cursor. An unsigned dictation leaves the text it followed, so undoing
-     * it puts the signature right before the cursor again. */
-    fun record(inserted: String?) { if (inserted != null) signed = inserted.trimEnd(' ') }
-
-    /** Any edit, a new field or leaving the editor ends it. */
-    fun clear() { signed = null }
-}
-
 /** Keys in, text out: the current word, autocorrection and its undo, spaces, shift and the key pages.
  * It talks to the editor only through [KeyboardTextTarget] and to the views through [KeyboardSurface]. */
 internal class KeyboardEngine(
@@ -156,6 +114,12 @@ internal class KeyboardEngine(
     private var lastEmojiAvailable = true
     private var selStart = -1
     private var selEnd = -1
+    // Labs › Keyboard › Hardware keyboard: the word a physical keyboard is typing is the editor's composing text,
+    // replaced whole at each letter ([composeToTarget]), from [composingStart] in the field.
+    private var composing = false
+    private var composingStart = -1
+    // Labs › Keyboard › Korean layout: the jamo typed since the last commit, shown as composing text from [composingStart].
+    private val hangul = HangulComposer()
 
     private fun recordExpectedCaret(caret: Int) {
         expectedCaret = caret
@@ -173,10 +137,12 @@ internal class KeyboardEngine(
         else anchor == current
     }
 
-    private fun wordBeforeCursorMatches(w: TypingWord): Boolean {
+    private fun wordBeforeCursorMatches(w: TypingWord, before: String? = null): Boolean {
         val token = w.token
         if (token.isEmpty() || secure) return false
-        val window = target.before(token.length + 16) ?: return false
+        // A text the caller already read is used when it ends with the word: reading the field again waits on the app's
+        // main thread for what the caller has. One that no longer does is a field that changed under it, read afresh.
+        val window = before?.takeIf { it.endsWith(token) } ?: target.before(token.length + 16) ?: return false
         if (!window.endsWith(token)) return false
         if (window.length == token.length) return true
         return w.startsWord(window.dropLast(token.length))
@@ -207,6 +173,39 @@ internal class KeyboardEngine(
         }
         return true
     }
+
+    /** Sets [text] as the editor's composing text from [at] on: the word a physical keyboard is typing, which each letter
+     * replaces whole and space or a mark replaces with what it spells. */
+    private fun composeToTarget(text: String, at: Int): Boolean {
+        val seq = selectionSeq
+        if (!target.compose(text)) return false
+        if (selectionSeq == seq) { selStart = at + text.length; selEnd = selStart }
+        return true
+    }
+
+    /** The word a physical keyboard was composing is done: the editor keeps it as text, never as a stale region. */
+    private fun endComposing() {
+        if (!composing) return
+        composing = false; composingStart = -1; hangul.reset()
+        target.finishComposing()
+    }
+
+    /** Labs › Keyboard › Korean layout: [jamo] joins the syllables being composed (null takes the last jamo back), which
+     * the editor shows as its composing text until space, a mark, Enter or a cursor move finishes them. */
+    private fun composeHangul(jamo: Char?): Boolean {
+        if (jamo == null && (!composing || hangul.isEmpty || hasSelection())) return false
+        keyIn(); edited(); kept.drop(); undo = null; clearSpaces()
+        if (hangul.isEmpty) { endComposing(); composing = true; composingStart = minOf(selStart, selEnd) }
+        val shown = if (jamo != null) hangul.type(jamo) else hangul.backspace().orEmpty()
+        val at = composingStart
+        if (if (at >= 0) !composeToTarget(shown, at) else !target.compose(shown)) { resetTyping(); return true }
+        recordExpectedCaret(if (at >= 0) at + shown.length else -1)
+        if (shown.isEmpty()) endComposing()
+        inputDone()
+        return true
+    }
+    private fun hangulKey(text: String) = !symbols && !secure && !keyEventEditor && text.length == 1 &&
+        HangulComposer.isJamo(text[0]) && layoutLanguage() == Spoken.Korean
     // Spaces, each remembered with the text before the cursor it left, so anything else in between
     // (another key, a tap in the text) cancels it: a space for double-space, a picked suggestion's
     // own space, and a space a pick held because the text after the cursor already separates it.
@@ -260,6 +259,8 @@ internal class KeyboardEngine(
         }
         tracker.finish()
         edited()
+        // The previous field's word, composing region and all, is gone with it.
+        composing = false; composingStart = -1; hangul.reset()
         editor = attribute
         val field = FieldTyping.of(attribute.inputType, attribute.imeOptions)
         secure = field.secure
@@ -330,6 +331,7 @@ internal class KeyboardEngine(
 
     /** Labs › Keyboard › Compact German layout changed: German's keys redraw with or without their umlaut keys. */
     fun compactGermanChanged() { showPlane() }
+    fun hungarianQwertyChanged() { showPlane() }
 
     /** The local currency changed (Labs › Keyboard › Local currency): the ?123 page and d's held symbol
      * redraw with the phone's own. */
@@ -385,13 +387,28 @@ internal class KeyboardEngine(
         background.execute { decoder.personal = read(decoder.model) }
     }
 
+    // The caps mode the field last answered, for this cursor, this mask and this edit: a space asks for the next words it
+    // offers and again when the app reports the space, and getCursorCapsMode waits on the app's main thread like every
+    // other call. Any edit of ours asks again ([edits]).
+    private var capsCaret = -2
+    private var capsMask = -1
+    private var capsEdits = -1
+    private var capsAnswer = false
+    private var edits = 0
     /** Whether the field asks for a capital here (with Auto-capitalisation on), or caps lock is on: what shift would show. */
     private fun capsWanted(): Boolean {
         if (shift.locked) return true
-        if (!feedback.autoCapitalize) return false
+        // Korean has no capitals: its shift doubles a consonant, so it never comes on by itself.
+        if (!feedback.autoCapitalize || layoutLanguage() == Spoken.Korean) return false
         val mask = (editor?.inputType ?: 0) and
             (InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_CAP_WORDS or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        return emojiQuery == null && !secure && mask != 0 && target.capsMode(mask) != 0
+        if (emojiQuery != null || secure || mask == 0) return false
+        // A field that never told us where its cursor is has no "same cursor" to keep: ask it every time.
+        if (selStart < 0) return target.capsMode(mask) != 0
+        if (capsCaret == selStart && capsMask == mask && capsEdits == edits) return capsAnswer
+        capsAnswer = target.capsMode(mask) != 0
+        capsCaret = selStart; capsMask = mask; capsEdits = edits
+        return capsAnswer
     }
     private fun refreshCaps(force: Boolean = false) {
         val was = shift.uppercase
@@ -404,7 +421,7 @@ internal class KeyboardEngine(
         surface?.showPage(KeyboardPage(layoutLanguage(), symbols, more, shift.uppercase, shift.locked, EnterKey.from(editor),
             FieldKind.of(editor?.inputType ?: 0), pad, feedback.numberRow,
             if (feedback.localCurrency && pad == null) LocalCurrency.local() else null, feedback.swiftKeyLayout,
-            feedback.compactGerman))
+            feedback.compactGerman, feedback.hungarianQwerty))
         // The strip's Emoji tool follows the page (Labs › Keyboard › Keyboard tools): the keys' emoji key is
         // on the letters only, never on a symbol page or a pad.
         val emoji = emojiAvailable
@@ -462,6 +479,7 @@ internal class KeyboardEngine(
     /** The symbol pad's !?#: back to the symbol page. */
     fun symbolsPage() { adaptive?.forget(); resetTyping(); pad = null; symbols = true; more = false; showPlane() }
     private fun resetTyping() {
+        endComposing()
         cancelChip(); word?.reset(); undo = null; expectedCaret = -1; pendingCarets.clear(); prefix = ""; kept.drop()
     }
     private fun clearSpaces() { spaceAnchor = null; pickedAnchor = null; fixedAnchor = null; heldAnchor = null; swipeAnchor = null }
@@ -642,7 +660,7 @@ internal class KeyboardEngine(
     fun likelierLetter(hit: Char, near: Map<Char, Double>, keys: Collection<Char>): Char {
         val w = word ?: return hit
         if (emojiQuery != null || w.standIn || exactField || near.isEmpty() || symbols || shift.locked || !feedback.autocorrect || !target.connected) return hit
-        return w.likelierKey(before(), hit, near, keys)
+        return w.likelierKey(hit, near, keys)
     }
     /** Shift as the keys show it: letters type capitals while it is on or held. */
     val uppercase get() = shift.uppercase
@@ -683,6 +701,7 @@ internal class KeyboardEngine(
     fun letter(text: String, x: Double, y: Double, grid: KeyGrid, explicit: Boolean = false, aimed: Boolean = true) {
         if (searched(text)) return
         if (!target.connected) return
+        if (hangulKey(text) && composeHangul(text[0])) return
         val speed = keyIn()
         edited(); kept.drop()
         val w = word
@@ -704,6 +723,86 @@ internal class KeyboardEngine(
         } else resetTyping()
         inputDone()
     }
+    /** Labs › Keyboard › Hardware keyboard: whether a physical keyboard's letters and spaces are typed through the word
+     * model here — a plain word field whose language has a typing model of its own. A password field, an email, URL or
+     * no-suggestion field, a terminal's own text, a number pad and a language English only stands in for all keep their
+     * keys exactly as they were: Hex reads none of them. */
+    val hardwareTyping get() = correctingField && !secure && !keyEventEditor && !symbols && !literalLayout &&
+        word?.standIn == false && target.connected
+
+    /** Labs › Keyboard › Hardware keyboard: [text] is one letter typed on a physical keyboard, as its layout made it (a
+     * capital, an accent). It joins the word in progress as the editor's composing text, so the strip offers its fixes
+     * and space or a mark puts one in. False when Hex must not type it — no model, no editor, or a caret inside a word
+     * Hex didn't start — and the app's own key handling types it as it always did. */
+    fun hardwareLetter(text: String): Boolean {
+        if (!hardwareTyping || text.length != 1 || !text[0].isLetter()) return false
+        val w = word ?: return false
+        var b = ""
+        if (w.token.isEmpty()) {
+            b = before()
+            if (!w.startsWord(b) || !canEndWord()) { resetTyping(); return false }
+        } else if (!wordBeforeCursorMatches(w)) {
+            resetTyping(); return false
+        }
+        edited(); kept.drop(); undo = null
+        if (w.token.isEmpty()) {
+            b = takeHeldSpace(b)
+            prefix = b.takeLast(40); w.reset(b)
+        }
+        clearSpaces()
+        // Longer than the word the keys read: the letter goes in as text, and the word in progress is left as typed.
+        if (w.token.length >= TypingWord.MAX_LENGTH) { type(text); return true }
+        val at = when {
+            composing && composingStart >= 0 -> composingStart
+            expectedCaret >= 0 -> expectedCaret
+            else -> minOf(selStart, selEnd)
+        }
+        // The editor never said where its cursor is: the letter is committed as text, and space still reads the spelling
+        // from the text before it.
+        if (at < 0) {
+            if (!commitToTarget(text)) { resetTyping(); return false }
+        } else if (composeToTarget(w.token + text, at)) {
+            composing = true; composingStart = at
+            recordExpectedCaret(at + w.token.length + text.length)
+        } else {
+            resetTyping(); return false
+        }
+        w.hardwareLetter(text)
+        showSuggestions(w)
+        inputDone()
+        return true
+    }
+
+    /** Backspace on a physical keyboard: while a word is composing its last letter goes; otherwise it is the keys'
+     * own Delete, which reverts a correction still right before the cursor first ("teh" comes back from "the "). */
+    fun hardwareBackspace(): Boolean {
+        if (!hardwareTyping) return false
+        val w = word
+        if (composing && w != null && w.token.isNotEmpty() && !hasSelection()) {
+            edited(); kept.drop(); clearSpaces()
+            w.pop()
+            if (w.token.isEmpty()) {
+                deleteBeforeTarget(1, codePoints = true)
+                endComposing()
+                showStrip(emptyList())
+            } else {
+                composeToTarget(w.token, composingStart)
+                recordExpectedCaret(composingStart + w.token.length)
+                showSuggestions(w)
+            }
+            return true
+        }
+        delete()
+        return true
+    }
+
+    /** A key that ends the word in progress (Enter, Tab, an arrow, a shortcut): its composing text is finished as typed —
+     * never corrected — and the app takes the key as its own. */
+    fun hardwareFinish() {
+        if (!composing) return
+        resetTyping(); clearSpaces(); showStrip(emptyList())
+    }
+
     // A space a pick held goes in before the next word starts; returns the text before the cursor.
     private fun takeHeldSpace(before: String): String {
         val held = sameAnchor(heldAnchor, before)
@@ -715,6 +814,9 @@ internal class KeyboardEngine(
     }
     private fun replace(old: String, new: String): Boolean {
         if (secure || !target.connected) return false
+        // A physical keyboard's word is composing text: it becomes plain text before it is replaced, so the delete and
+        // the commit act on what the editor holds.
+        endComposing()
         // With a non-empty selection deleteSurroundingText would remove text outside the selection.
         if (hasSelection() || (old.isNotEmpty() && !endsWith(old))) return false
         val seq = selectionSeq
@@ -745,8 +847,8 @@ internal class KeyboardEngine(
         edited()
         if (secure || (symbols && w.token.isEmpty())) return
         val old = w.token
-        if (old.isNotEmpty() && !wordBeforeCursorMatches(w)) { resetTyping(); showStrip(emptyList()); return }
         val b = before()
+        if (old.isNotEmpty() && !wordBeforeCursorMatches(w, b)) { resetTyping(); showStrip(emptyList()); return }
         val lead = old.isEmpty() && canEndWord() && !w.startsWord(b) && TypingWord.endsBareWord(b)
         // A next word goes in only where the strip offers next words: never before a letter, as inside a word.
         if (old.isEmpty() && (!canEndWord() || (!lead && !w.startsWord(b)))) return
@@ -833,6 +935,8 @@ internal class KeyboardEngine(
         if (!target.connected) return
         keyIn()
         edited()
+        // The word a physical keyboard typed is composing text: a space replaces it, so it becomes plain text first.
+        endComposing()
         val now = clock()
         val b = before()
         when {
@@ -870,7 +974,7 @@ internal class KeyboardEngine(
                     return
                 }
             }
-            if (feedback.autocorrect && correctingField && old.isNotEmpty() && wordBeforeCursorMatches(w)) {
+            if (feedback.autocorrect && correctingField && old.isNotEmpty() && wordBeforeCursorMatches(w, b)) {
                 val speed = w.speed
                 val fix = w.finish(' ', point, grid, ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
                 if (fix != null && replace(fix.original, fix.replacement + " ")) {
@@ -906,7 +1010,7 @@ internal class KeyboardEngine(
         val b = before()
         val placed = if (smartQuotesHere()) SmartQuotes.typed(value, b.lastOrNull()) else value
         val w = word
-        if (value == '\'' && w != null && w.token.isNotEmpty() && wordBeforeCursorMatches(w) &&
+        if (value == '\'' && w != null && w.token.isNotEmpty() && wordBeforeCursorMatches(w, b) &&
             canEndWord() && !w.startsWord(b + placed)) {
             keyIn(); edited(); kept.drop(); undo = null; clearSpaces()
             val str = placed.toString()
@@ -928,9 +1032,11 @@ internal class KeyboardEngine(
         if (!target.connected) return
         keyIn()
         edited()
+        // A mark or digit committed over a physical keyboard's word would replace it, as commitText does.
+        endComposing()
         if (value == " ") { space(); return }
         if (value == SmartQuotes.CLOSING_DOUBLE.toString() && closeQuote(SmartQuotes.CLOSING_DOUBLE)) return
-        val b = before()
+        val b = SmartQuotes.decade(value, before()) { old, new -> smartQuotesHere() && replace(old, new) } // "anni ‘" + "8"
         val mark = value.length == 1 && TypingWord.endsWord(value[0])
         // A clause-ending mark takes the space a picked suggestion, an autocorrection or a text replacement typed
         // ("Hello,", or "Hello, " with Space after punctuation); in a URL field, so does any mark that joins a word
@@ -963,7 +1069,7 @@ internal class KeyboardEngine(
                     showPredictions(advanceBefore(text, swap.original.length, inserted)); inputDone(); return
                 }
             }
-            if (feedback.autocorrect && correctingField && w.token.isNotEmpty() && wordBeforeCursorMatches(w)) {
+            if (feedback.autocorrect && correctingField && w.token.isNotEmpty() && wordBeforeCursorMatches(w, text)) {
                 val lang = w.decoder.model.language
                 val speed = w.speed
                 val fix = w.finish(value[0], commit = ::smartWord) { orig, repl -> feedback.blocked(lang, orig, repl) }
@@ -992,6 +1098,8 @@ internal class KeyboardEngine(
     fun delete() {
         emojiQuery?.let { it.delete(); return }
         if (!target.connected) return
+        if (composeHangul(null)) return
+        endComposing()
         keyIn(); kept.drop()
         // Hex's own Delete is the person removing text, so a field that then empties was cleared by them.
         tracker.keyboardRemoved()
@@ -1015,7 +1123,7 @@ internal class KeyboardEngine(
             showStrip(listOf(Suggestion(last.original.substringAfterLast(' '), Suggestion.Kind.Typed))); return
         }
         val w = word
-        val track = w != null && w.token.isNotEmpty() && !hasSelection() && wordBeforeCursorMatches(w)
+        val track = w != null && w.token.isNotEmpty() && !hasSelection() && wordBeforeCursorMatches(w, b)
         if (hasSelection()) { adaptive?.forget(); commitToTarget(""); resetTyping() }
         else {
             // Adaptive touch: a letter erased and retyped at the same place teaches where the first tap meant to go.
@@ -1039,6 +1147,7 @@ internal class KeyboardEngine(
     fun enter() {
         emojiQuery?.let { it.enter(); return }
         edited()
+        endComposing()
         val b = if (keyEventEditor) "" else before()
         // A text replacement that ends the text goes in before the line break or the editor's action;
         // teach adaptive touch before resetting the word in progress.
@@ -1126,6 +1235,7 @@ internal class KeyboardEngine(
     fun insertDictation(text: String, language: String?, signature: Boolean = false, heard: String? = null,
                         learn: Boolean = false) {
         if (!target.connected) return
+        endComposing()
         val before = if (secure) null else target.before(maxOf(64, continuation.reach))
         // The lab's anchors; off, the single character spacing has always read.
         val after = target.after(if (learn) DictationTracker.anchorLength else 1)
@@ -1228,6 +1338,7 @@ internal class KeyboardEngine(
      * last key press's read of the text after the cursor. */
     private fun edited() {
         afterRead = false
+        edits++
         if (dictated != null) offerUndo(null); continuation.clear(); forgetSwipe(); retries.forget()
     }
 

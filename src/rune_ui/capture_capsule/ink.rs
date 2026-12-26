@@ -186,12 +186,16 @@ fn start_glow(ms: f32) -> f32 {
 pub(crate) struct InkState {
     source: Option<InkSource>,
     scene: Scene,
-    /// The target the overlay covers, in global points.
-    placed: Option<[f32; 4]>,
+    /// The target the overlay covers, in its display's points, and that
+    /// display.
+    placed: Option<([f32; 4], rune::DisplayTarget)>,
     overlay: Option<OverlayHandle<InkState>>,
     shown: bool,
     /// The overlay takes the pointer to draw.
     drawing: bool,
+    /// The overlay sits over open menus ([`MACOS_INK_LEVEL`]); it drops
+    /// below the capsule while the pen is on, so the pen can be clicked off.
+    over_menus: bool,
     /// Where the pointer last was on the overlay, and where the pen went
     /// down (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -232,6 +236,7 @@ impl InkState {
             overlay: None,
             shown: true,
             drawing: false,
+            over_menus: true,
             pointer: [0.0; 2],
             pressed_at: [0.0; 2],
             #[cfg(target_os = "linux")]
@@ -279,7 +284,15 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     });
-    let scale = crate::capture_host::pixels_per_point() as f32;
+    let frame = ink.target;
+    // The display holding the target's centre: the overlay goes on it and
+    // draws in its points, at its own scale (a Windows monitor's may differ
+    // from the primary's).
+    let space = crate::capture_host::display_space_at(
+        frame.x + frame.width / 2.0,
+        frame.y + frame.height / 2.0,
+    );
+    let scale = space.scale as f32;
     #[cfg(target_os = "linux")]
     let mut scene = Scene::at(&ink, source.now_ms(), tip).in_points(scale);
     #[cfg(not(target_os = "linux"))]
@@ -290,13 +303,8 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
     {
         scene.glow = 0.0;
     }
-    let frame = ink.target;
-    let rect = [
-        frame.x as f32 / scale,
-        frame.y as f32 / scale,
-        scene.size[0],
-        scene.size[1],
-    ];
+    let local = space.local_points([frame.x, frame.y, frame.width, frame.height]);
+    let rect = [local[0], local[1], scene.size[0], scene.size[1]];
     let drawing = crate::capture_host::drawing();
     // The drawing surface's hit regions come from the view, so a change
     // must lay it out again even when no ink changed: without it, the
@@ -333,11 +341,33 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
             changed(drawing);
         }
     }
+    // While the pen is on the overlay takes every click, so it goes back
+    // under the capsule (whose pen turns drawing off); otherwise, Shift ink
+    // and the held key's ink show over open menus too. Other desktops
+    // ignore the macOS level.
+    let over_menus = !(drawing && crate::capture_host::pen_on());
+    if over_menus != s.over_menus {
+        s.over_menus = over_menus;
+        if let Some(overlay) = &s.overlay {
+            overlay.set_macos_level(if over_menus {
+                MACOS_INK_LEVEL
+            } else {
+                MACOS_UNDER_CAPSULE_LEVEL
+            });
+        }
+    }
     if let Some(overlay) = &s.overlay {
         // Linux keeps the whole screen: Wayland says nothing of where the
         // recorded screen is.
-        if cfg!(not(target_os = "linux")) && s.placed != Some(rect) {
-            s.placed = Some(rect);
+        // Elsewhere it goes on the display holding the target, in that
+        // display's points.
+        let on_display = matches!(&s.placed, Some((_, on)) if *on == space.target);
+        let moved = !on_display || matches!(&s.placed, Some((at, _)) if *at != rect);
+        if cfg!(not(target_os = "linux")) && moved {
+            if !on_display {
+                overlay.set_display(space.target.clone());
+            }
+            s.placed = Some((rect, space.target));
             overlay.set_placement(Some(rune::OverlayPlacement::Rect {
                 x: rect[0],
                 y: rect[1],
@@ -391,29 +421,35 @@ fn visible_strokes(
 
 /// The recording keeps every stroke for export; the overlay needs only
 /// those still visible. Filter while borrowed, before cloning their points.
+/// Each lock is taken and released in its own statement: the input thread
+/// locks `live_ink` before `strokes`, so holding both here would deadlock.
 fn visible_snapshot(
     telemetry: &scrawl_capture::capture::SharedCaptureTelemetry,
     now_ms: u64,
 ) -> InkSnapshot {
+    let target = *telemetry
+        .target_frame
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let strokes = visible_strokes(
+        &telemetry.strokes.lock().unwrap_or_else(|e| e.into_inner()),
+        now_ms,
+    );
+    let live = telemetry
+        .live_ink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let laser = telemetry
+        .active_laser
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     InkSnapshot {
-        target: *telemetry
-            .target_frame
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-        strokes: visible_strokes(
-            &telemetry.strokes.lock().unwrap_or_else(|e| e.into_inner()),
-            now_ms,
-        ),
-        live: telemetry
-            .live_ink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-        laser: telemetry
-            .active_laser
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        target,
+        strokes,
+        live,
+        laser,
         glow: telemetry.start_glow.load(Ordering::Acquire),
     }
 }
@@ -517,9 +553,19 @@ impl InkOverlay {
                 },
                 ..Default::default()
             })
+            // Over open menus too (`NSPopUpMenuWindowLevel`, 101), which
+            // sit far above the overlay levels: the ink marks what the
+            // pointer is on, including a menu bar item's open menu. Not
+            // drawing, it is click-through, so the menu keeps its clicks;
+            // `poll` drops it under the capsule while the pen is on.
+            .macos_level(MACOS_INK_LEVEL)
             .release_gpu_when_hidden()
             .poll(poll)
             .on_created(|c| {
+                // Covering its monitor, it must not read as a full-screen
+                // app to the Windows shell (#3616).
+                #[cfg(target_os = "windows")]
+                crate::windows::full_screen::mark_overlay("Hex ink");
                 if let Some(window) = c.window_number {
                     crate::capture_host::exclude_window(
                         crate::capture_host::OwnWindow::Ink,
@@ -548,6 +594,13 @@ impl InkOverlay {
         self.overlay.update(|_, tx| tx.wake_after(Duration::ZERO));
     }
 }
+
+/// The ink's macOS window level: one above `NSPopUpMenuWindowLevel` (101),
+/// so open menus, the menu bar and pop-ups never cover it.
+const MACOS_INK_LEVEL: isize = 102;
+/// The ink's macOS level while the pen is on: `OverlayLevel::AboveStatus`,
+/// under the capsule (`OverlayLevel::AboveOverlays`, 27).
+const MACOS_UNDER_CAPSULE_LEVEL: isize = 26;
 
 /// Whether the ink overlay asks for the keyboard (for Escape) while drawing.
 /// XWayland never focuses it. Windows' keyboard hook already hears Escape,
@@ -672,7 +725,8 @@ fn escape(_: &mut InkState, key: &rune::KeyEvent, _: &mut Tx) -> bool {
 
 /// The whole screen. While Annotate draws, every pointer move draws and
 /// the screen takes the pointer, except a hole over the capsule's pill (top
-/// centre, where the capsule's panel sits), so the pen can be clicked off.
+/// centre, where the capsule's panel was placed), so the pen can be clicked
+/// off. Both overlays measure from the output's true top, past any bar.
 /// `scale` is the screen's pixels per point, and `space` is where the
 /// overlay lays out (XWayland or a layer surface), which [`INK_ROOT`]'s
 /// laid-out size reads.
@@ -710,7 +764,7 @@ fn draw_surface(drawing: bool, scale: f32, space: crate::capture_host::InkSpace)
     let [px, py, pw, ph] = crate::capture_host::capsule_pill().unwrap_or([0.0; 4]);
     // The pill's offset from the panel's centre, which is the screen's.
     let off = px + pw * 0.5 - PANEL_W * 0.5;
-    let top = super::PANEL_MARGIN + py;
+    let top = pill_top(py);
     let regions = col()
         .w_full()
         .h_full()
@@ -736,6 +790,14 @@ fn draw_surface(drawing: bool, scale: f32, space: crate::capture_host::InkSpace)
             },
         )
         .child(regions)
+}
+
+/// The capsule's pill's top in screen points, `pill_y` down its panel: from
+/// where the panel was last placed, which drops below a meeting capsule in
+/// its way.
+#[cfg(target_os = "linux")]
+fn pill_top(pill_y: f32) -> f32 {
+    crate::capture_host::capsule_margin().unwrap_or(super::PANEL_MARGIN) + pill_y
 }
 
 /// One canvas holding `segments` (from, to, width), cropped to their bounds
@@ -775,8 +837,11 @@ pub(crate) fn layer(
     });
     Some(
         canvas(shape)
+            .key("hud-ink-layer")
             .absolute(origin[0], origin[1])
-            .size(hi[0] - lo[0] + 2.0 * reach, hi[1] - lo[1] + 2.0 * reach),
+            .size(hi[0] - lo[0] + 2.0 * reach, hi[1] - lo[1] + 2.0 * reach)
+            .instant_changes()
+            .instant_entrances(),
     )
 }
 
@@ -918,5 +983,15 @@ pub(crate) mod tests {
             Scene::at(&ink, 0, Some([300.0, 250.0])).tip,
             Some([200.0, 200.0])
         );
+    }
+
+    /// The hole the pen is clicked off through follows the panel as placed,
+    /// so a capsule dropped below a meeting capsule stays clickable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pens_hole_follows_the_placed_capsule() {
+        let dropped = super::super::PANEL_MARGIN + 60.0;
+        crate::capture_host::set_capsule_margin(dropped);
+        assert_eq!(pill_top(22.0), dropped + 22.0);
     }
 }

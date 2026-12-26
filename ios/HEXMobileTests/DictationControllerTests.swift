@@ -1,4 +1,5 @@
 import AVFAudio
+import FluidAudio
 import Speech
 import UIKit
 import XCTest
@@ -29,7 +30,14 @@ private final class FakeAudioCapture: ActiveAudioCapture {
 @MainActor
 private final class FakeAudioManager: AudioManaging {
     var isKeepaliveRunning = false
+    var captureChangesOtherAudio = false
+    var sessionNeedsDeactivationToRestoreOtherAudio = false
+    var audioEvents: [String] = []
     var permissionGranted = true
+    var recordPermission: AVAudioApplication.recordPermission = .undetermined
+    var permissionRequests = 0
+    var delegatesLowerAudioToKeyboard = false
+    var appDucksOtherAudio: Bool { sessionNeedsDeactivationToRestoreOtherAudio }
     var keepaliveShouldThrow = false
     var keepaliveError: Error = CocoaError(.coderInvalidValue)
     var nextCaptureDuration: TimeInterval = 1.4
@@ -48,10 +56,12 @@ private final class FakeAudioManager: AudioManaging {
     var onUnexpectedCaptureEnd: ((URL, Bool) -> Void)?
 
     func requestPermission() async -> Bool {
-        permissionGranted
+        permissionRequests += 1
+        return permissionGranted
     }
 
     func startKeepalive() throws {
+        audioEvents.append("keepalive")
         keepaliveStarts += 1
         if keepaliveShouldThrow {
             isKeepaliveRunning = false
@@ -65,6 +75,8 @@ private final class FakeAudioManager: AudioManaging {
     }
 
     func deactivateSession() {
+        audioEvents.append("deactivate")
+        sessionNeedsDeactivationToRestoreOtherAudio = false
         isKeepaliveRunning = false
         deactivateCount += 1
     }
@@ -75,6 +87,8 @@ private final class FakeAudioManager: AudioManaging {
         microphone: MicrophoneChoice
     ) throws -> any ActiveAudioCapture {
         captureMicrophones.append(microphone)
+        sessionNeedsDeactivationToRestoreOtherAudio = captureChangesOtherAudio
+        audioEvents.append("capture")
         isKeepaliveRunning = false
         if captureShouldThrow {
             throw CocoaError(.fileWriteUnknown)
@@ -116,6 +130,11 @@ private actor ControlledTranscriber: LocalTranscribing {
     private(set) var vocabularyArguments: [[String]] = []
     private var suspendNext = false
     private var nextError: Error?
+    private(set) var lastTranscriptLanguage: String?
+
+    func setLastTranscriptLanguage(_ language: String?) {
+        lastTranscriptLanguage = language
+    }
 
     func failNext(with error: Error) {
         nextError = error
@@ -515,6 +534,60 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "failed")
     }
 
+    func testEveryCaptureExitReleasesOtherAudioBeforeWarmKeepalive() async throws {
+        for exit in ["done", "cancel", "short", "start-error", "interruption", "recorder-error", "keepalive-error"] {
+            let audio = FakeAudioManager()
+            audio.captureChangesOtherAudio = true
+            let transcriber = ControlledTranscriber()
+            let controller = DictationController(
+                audio: audio,
+                keyboardBridge: KeyboardBridge(defaults: defaults),
+                transcriber: transcriber,
+                transcriberFactory: { transcriber },
+                now: { 8_000 },
+                autoPrepareOnInit: false
+            )
+            controller.prepareModel()
+            try await settle()
+            controller.selectWarmDuration(.fiveMinutes)
+            try await settle()
+            audio.audioEvents.removeAll()
+            audio.captureShouldThrow = exit == "start-error"
+            if exit == "short" { audio.nextCaptureDuration = 0.1 }
+            controller.startRecording(keyboardJobID: exit)
+            try await settle()
+            if exit != "start-error" { audio.audioEvents.removeAll() }
+            switch exit {
+            case "start-error": break
+            case "cancel": controller.cancelCurrentJob()
+            case "interruption": controller.handleAudioSystemEvent(.interruptionBegan)
+            case "recorder-error":
+                let url = try XCTUnwrap(audio.createdCaptures.last?.url)
+                audio.onUnexpectedCaptureEnd?(url, false)
+            case "keepalive-error":
+                audio.keepaliveShouldThrow = true
+                controller.finishRecording()
+            default: controller.finishRecording()
+            }
+            // These calls are synchronous: no await before checking the release bracket.
+            let events = audio.audioEvents.filter { $0 != "capture" }
+            XCTAssertEqual(events.first, "deactivate", exit)
+            XCTAssertFalse(audio.sessionNeedsDeactivationToRestoreOtherAudio, exit)
+            if exit == "interruption" {
+                XCTAssertFalse(events.contains("keepalive"))
+                XCTAssertTrue(controller.warmSession.isSuspendedOnInterruption)
+            } else {
+                XCTAssertEqual(events.dropFirst().first, "keepalive", exit)
+            }
+            if exit == "keepalive-error" {
+                XCTAssertFalse(controller.warmSession.isWarm)
+                XCTAssertFalse(audio.isKeepaliveRunning)
+            }
+            controller.selectWarmDuration(.off)
+            try await settle()
+        }
+    }
+
     func testAudioInterruptionsAndRouteChangesNeverLeaveStuckListeningState() async throws {
         let now = 8_000.0
         let audio = FakeAudioManager()
@@ -783,7 +856,7 @@ final class DictationControllerTests: XCTestCase {
         controller.prepareModel()
         try await settle()
         XCTAssertEqual(controller.warmDuration, .off)
-        XCTAssertFalse(controller.showsKeepMicWarm)
+        XCTAssertTrue(controller.showsKeepMicWarm)
 
         let record = KeyboardSelfDictation(defaults: defaults)
         XCTAssertNil(record.handedToHex)
@@ -805,7 +878,7 @@ final class DictationControllerTests: XCTestCase {
         controller.refreshWarmDuration()
         XCTAssertEqual(controller.warmDuration, .off)
         XCTAssertFalse(controller.keyboardSessionEnabled, "an idle warm session ends")
-        XCTAssertFalse(controller.showsKeepMicWarm)
+        XCTAssertTrue(controller.showsKeepMicWarm)
     }
 
     func testMeterRecoversAfterCaptureStartsTemporarilyNotRecording() async throws {
@@ -1435,6 +1508,34 @@ final class DictationControllerTests: XCTestCase {
     /// (TestFlight build 56: Spanish speech transcribed as English was "incomprehensible"); a
     /// language picked by hand stays put. With the switch off, a switch on the space bar
     /// prepares nothing (TestFlight build 150: English speech came out as German).
+    /// Labs › Two-language dictation on an English iPhone: the German reading won, so the steps
+    /// after it run in German. In English, the filler rules dropped "Er" and "um" from German
+    /// ("Er kommt um acht." -> "Kommt acht."; https://x.com/hybridherbst/status/2130799274170490957).
+    func testTheStepsAfterTranscriptionRunInTheLanguageTheTranscriptCameOutIn() async throws {
+        let transcriber = ControlledTranscriber()
+        await transcriber.setCannedOutput("Er kommt um acht.")
+        await transcriber.setLastTranscriptLanguage("de-DE")
+        let bridge = KeyboardBridge(defaults: defaults)
+        bridge.style = .polished
+        let controller = DictationController(
+            audio: FakeAudioManager(),
+            keyboardBridge: bridge,
+            transcriber: transcriber,
+            transcriberFactory: { transcriber },
+            autoPrepareOnInit: false,
+            cleanupTaggerSettings: CleanupTaggerSettings(defaults: defaults),
+            languageSettings: LanguageSettings(defaults: defaults)
+        )
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(controller.transcriptionLanguageID, "en-US", "the engine's language is English")
+        controller.startRecording()
+        try await settle()
+        controller.finishRecording()
+        try await settle()
+        XCTAssertEqual(controller.transcript, "Er kommt um acht.")
+    }
+
     func testAutomaticDictationFollowsTheKeyboardsLanguage() async throws {
         let transcriber = ControlledTranscriber()
         let languages = LanguageSettings(defaults: defaults)
@@ -1489,6 +1590,56 @@ final class DictationControllerTests: XCTestCase {
         try await settle()
         XCTAssertEqual(preparations, 5, "a language picked by hand doesn't follow")
         XCTAssertEqual(languages.effectiveDictationLanguage, "es-MX")
+    }
+
+    /// Automatic made German speech come out as German-looking gibberish until the language
+    /// was switched to English and back in Settings (https://x.com/hybridherbst/status/2130957110624067842):
+    /// Hex picks its engine once, and an App Group change it didn't hear about (the keyboard's
+    /// language switch outside a warm session; a launch before the first unlock, which reads
+    /// Multilingual as off) kept the engine picked before. Back in front, Hex picks again.
+    func testComingToTheFrontPicksTheEngineTheAppGroupNowAsksFor() async throws {
+        let transcriber = ControlledTranscriber()
+        let languages = LanguageSettings(defaults: defaults)
+        languages.supportedDictationLanguages = ["en-US", "de-DE"]
+        var switches = EngineSettings(multilingual: false, cohereNano: false)
+        var preparations = 0
+        let controller = DictationController(
+            audio: FakeAudioManager(),
+            keyboardBridge: KeyboardBridge(defaults: defaults),
+            transcriber: transcriber,
+            transcriberFactory: {
+                preparations += 1
+                return transcriber
+            },
+            autoPrepareOnInit: false,
+            languageSettings: languages,
+            engineSettings: { switches }
+        )
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(preparations, 1)
+        controller.appMovedToBackground()
+        controller.appBecameActive()
+        try await settle()
+        XCTAssertEqual(preparations, 1, "nothing changed, nothing prepared")
+
+        // Multilingual reads on once the App Group can be read.
+        switches.multilingual = true
+        controller.appMovedToBackground()
+        controller.appBecameActive()
+        try await settle()
+        XCTAssertEqual(preparations, 2, "the engine Multilingual picks")
+        controller.appBecameActive()
+        try await settle()
+        XCTAssertEqual(preparations, 2, "once")
+
+        // The keyboard's language switch wrote German while Hex wasn't warm.
+        languages.dictationLanguage = "de-DE"
+        controller.appMovedToBackground()
+        controller.appBecameActive()
+        try await settle()
+        XCTAssertEqual(controller.dictationLanguage, "de-DE")
+        XCTAssertEqual(preparations, 3, "German's model")
     }
 
     /// Parakeet V2 knows only English: Spanish goes to Apple Speech whatever happens, even when
@@ -1876,6 +2027,38 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "parakeet.loadInterrupted"))
     }
 
+    /// #2574: one interrupted Ultra load before an update and one after it set the downloaded
+    /// model aside, until the experiment was turned off and on (a 632 MB download again).
+    func testAnUpdateStartsTheInterruptedLoadCountAgain() {
+        func guardOn(_ build: String) -> ParakeetLoadGuard {
+            ParakeetLoadGuard(model: ParakeetUltraTranscriber.loadGuardModel, defaults: defaults, build: build)
+        }
+        let before = guardOn("148")
+        before.noteLaunch()
+        before.begin()
+        // The update ends build 148 mid-load; build 149 launches.
+        let after = guardOn("149")
+        after.noteLaunch()
+        XCTAssertFalse(after.lastLoadWasInterrupted, "a load the update ended is no strike")
+        after.begin()
+        after.noteLaunch()
+        XCTAssertFalse(after.lastLoadWasInterrupted, "one strike on this build tries again")
+        after.begin()
+        after.noteLaunch()
+        XCTAssertTrue(after.lastLoadWasInterrupted, "two in a row on one build still set it aside")
+
+        // Strikes counted before an update never carry over, even from a build that kept no record.
+        let legacy = guardOn("150")
+        defaults.removeObject(forKey: "\(ParakeetUltraTranscriber.loadGuardModel).loadCountBuild")
+        defaults.set(1, forKey: "\(ParakeetUltraTranscriber.loadGuardModel).loadInterruptions")
+        defaults.set(Date().timeIntervalSince1970, forKey: "\(ParakeetUltraTranscriber.loadGuardModel).loadStartedAt")
+        legacy.noteLaunch()
+        XCTAssertFalse(legacy.lastLoadWasInterrupted)
+        legacy.begin()
+        legacy.noteLaunch()
+        XCTAssertFalse(legacy.lastLoadWasInterrupted, "the old build's strike was forgotten")
+    }
+
     // MARK: - Settings › Dictation › Model: Multilingual
 
     /// 6 GB and 4 GB iPhones report about this much.
@@ -1955,6 +2138,39 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(keyboard.handoffReason(osMajorVersion: 18, includeRecentHandoff: false), .openedHex, "before iOS 26, as before")
     }
 
+    /// #2526: with Labs › Two-language dictation and the multilingual model both on, the
+    /// keyboard's Parakeet plan never loads the multilingual model, so the keyboard dictates in
+    /// place with two-language Apple Speech instead of waiting on a model it never loads and
+    /// sending every dictation to Hex (TestFlight 147, before #2707 removed that handoff).
+    func testTwoLanguageDictationWithTheMultilingualModelDictatesInTheKeyboard() {
+        LanguageSettings(defaults: defaults).chooseDictationLanguage("de-DE")
+        MultilingualParakeetSettings(defaults: defaults).isEnabled = true
+        TwoLanguageDictationSettings(defaults: defaults).isEnabled = true
+
+        let plan = KeyboardParakeetPlan.resolve(
+            isEnabled: true,
+            fitsDevice: true,
+            twoLanguageEnabled: TwoLanguageDictationSettings(defaults: defaults).isEnabled,
+            multilingualLanguage: "de-DE",
+            wantedLanguage: "de-DE",
+            keyboardLimit: 177 * KeyboardParakeetBudget.megabyte,
+            v2Downloaded: true,
+            ultraDownloaded: true
+        )
+        XCTAssertEqual(plan, .twoLanguage)
+        XCTAssertNil(plan.modelChoice, "Apple Speech, two languages, in the keyboard")
+
+        let reason = KeyboardSelfDictation(defaults: defaults).handoffReason(osMajorVersion: 26, includeRecentHandoff: false)
+        XCTAssertNil(reason, "nothing about the multilingual model sends the dictation to Hex")
+        XCTAssertEqual(
+            DictationRoute.resolve(
+                hasFullAccess: true, isModelInstalled: true, isWarmAvailable: false,
+                localAvailable: reason == nil, opensHexReason: reason
+            ),
+            .inKeyboard
+        )
+    }
+
     func testOnlyASwitchTurnedOffDeletesTheMultilingualModelAtLaunch() {
         let settings = MultilingualParakeetSettings(defaults: defaults)
         XCTAssertFalse(settings.isTurnedOff, "never set: nothing to delete")
@@ -2021,7 +2237,11 @@ final class DictationControllerTests: XCTestCase {
 
     func testALongDictationGoesToApplesEngineWhichStreamsIt() {
         let mb = KeyboardParakeetBudget.megabyte
-        XCTAssertEqual(KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: 60), 54 * mb, "24 MB and 0.5 MB a second")
+        XCTAssertEqual(
+            KeyboardParakeetBudget.transcribeHeadroom(audioSeconds: 60),
+            31 * mb + mb / 2,
+            "24 MB and 0.125 MB a second once capture downsamples to 16 kHz"
+        )
         // The iPhone 17 Pro's keyboard after many dictations: 91 MB of its 177 MB.
         XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 86 * mb, audioSeconds: 60))
         XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 86 * mb, audioSeconds: 90))
@@ -2029,11 +2249,14 @@ final class DictationControllerTests: XCTestCase {
             KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 86 * mb, audioSeconds: 91),
             "longer than 90 s goes to Apple's engine, whatever the room"
         )
+        // Streaming 16 kHz capture frees ~35-40 MB of post-stop resample buffers, so 50 MB free now fits 60-90 s.
+        XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 50 * mb, audioSeconds: 60))
+        XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 50 * mb, audioSeconds: 90))
         XCTAssertFalse(
-            KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 50 * mb, audioSeconds: 60),
-            "a keyboard with less room: 60 s needs 54 MB"
+            KeyboardParakeetBudget.allowsTranscription(footprint: 101 * mb, available: 30 * mb, audioSeconds: 60),
+            "a keyboard at the 131 MB floor with 30 MB free: 60 s needs 31.5 MB"
         )
-        XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 91 * mb, available: 50 * mb, audioSeconds: 40))
+        XCTAssertTrue(KeyboardParakeetBudget.allowsTranscription(footprint: 101 * mb, available: 30 * mb, audioSeconds: 40))
         XCTAssertFalse(
             KeyboardParakeetBudget.allowsTranscription(footprint: 20 * mb, available: 0, audioSeconds: 120),
             "the cap holds where iOS sets no limit (the simulator)"
@@ -2176,8 +2399,8 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(ParakeetUltraModel.directory, SpeechModelStore.parakeetUltra)
         XCTAssertEqual(
             SpeechModelStore.parakeetUltraFolder,
-            "parakeet-ultra-coreml-\(ParakeetUltraModel.revision.prefix(7))",
-            "the keyboard looks for Ultra under its pinned revision"
+            Repo.parakeetUltra.folderName,
+            "FluidAudio's native .ultra loader resolves Repo.parakeetUltra.folderName"
         )
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2204,6 +2427,35 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertTrue(SpeechModelStore.isComplete(new), "a complete copy in the App Group stays")
         XCTAssertFalse(files.fileExists(atPath: old.path), "and the old, partial one goes")
         XCTAssertTrue(compiled.isCurrent, "nothing moved: what Core ML compiled still holds")
+
+        // 0.15.5 -> 0.18.5 migration: a complete `parakeet-ultra-coreml-95eaa59` folder stays
+        // readable by the keyboard before Hex opens, then renames in place to `parakeet-ultra`
+        // without re-downloading, even over an interrupted partial at the new path.
+        let speechModels = root.appendingPathComponent("SpeechModels", isDirectory: true)
+        let legacyUltra = speechModels.appendingPathComponent(SpeechModelStore.legacyParakeetUltraFolder, isDirectory: true)
+        let currentUltra = speechModels.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true)
+        try ParakeetUltraModel.writeStubCompleteModel(in: legacyUltra)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: legacyUltra))
+        XCTAssertEqual(
+            SpeechModelStore.availableParakeetUltra(in: speechModels),
+            legacyUltra,
+            "the keyboard still finds a complete 0.15.5 Ultra folder before Hex opens to rename it"
+        )
+        try partial(in: currentUltra)
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: currentUltra))
+        compiled.markCurrent()
+        SpeechModelStore.move(
+            from: legacyUltra,
+            to: currentUltra,
+            isComplete: { ParakeetUltraModel.isDownloaded(in: $0) },
+            forgetting: compiled,
+            fileManager: files
+        )
+        XCTAssertFalse(files.fileExists(atPath: legacyUltra.path))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: currentUltra))
+        XCTAssertTrue(AsrModels.modelsExist(at: currentUltra, version: .ultra))
+        XCTAssertEqual(SpeechModelStore.availableParakeetUltra(in: speechModels), currentUltra)
+        XCTAssertFalse(compiled.isCurrent)
     }
 
     func testTheMultilingualDownloadResumesFromItsPartialFileAndSaysItsBytes() async throws {
@@ -2213,7 +2465,8 @@ final class DictationControllerTests: XCTestCase {
         let partial = model.folder.appendingPathComponent(first.path).appendingPathExtension("partial")
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try model.bodies[first.path]!.prefix(1000).write(to: partial)
-        XCTAssertEqual(ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files), 1000)
+        try Data("\"stub-etag\"".utf8).write(to: partial.appendingPathExtension("etag"))
+        XCTAssertEqual(ParakeetUltraModel.bytesOnDisk(in: model.folder), 1000, ".partial counts, .partial.etag sidecar does not")
 
         let download = model.download()
         download.start()
@@ -2225,7 +2478,7 @@ final class DictationControllerTests: XCTestCase {
         XCTAssertEqual(download.status, "Downloading the multilingual model: 1\u{00A0}KB of 5\u{00A0}KB")
         try await waitUntil { download.state == .loading }
 
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
         XCTAssertEqual(UltraStubProtocol.requested.first ?? nil, "bytes=1000-", "resumed with a range")
     }
 
@@ -2259,7 +2512,7 @@ final class DictationControllerTests: XCTestCase {
         network.allowMobileData(for: .multilingual)
         download.start()
         try await waitUntil { download.state == .loading }
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
 
         // On Wi-Fi: at once, with no Use mobile data.
         let wifi = SpeechModelDownloadNetwork(defaults: defaults, isUnmetered: true, watchesConnection: false)
@@ -2287,7 +2540,7 @@ final class DictationControllerTests: XCTestCase {
         download.start()
         XCTAssertTrue(download.isWaitingForWiFi)
         network.report(unmetered: true)
-        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files) == 800 }
+        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder) == 800 }
         XCTAssertTrue(download.isRunning, "Wi-Fi came back: started by itself")
 
         network.report(unmetered: false)
@@ -2325,7 +2578,7 @@ final class DictationControllerTests: XCTestCase {
         try await waitUntil(seconds: 10) { download.state == .loading }
 
         XCTAssertEqual(finished, 1)
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
         XCTAssertEqual(
             Array(UltraStubProtocol.requested.prefix(3)),
             [nil, "bytes=1200-", "bytes=2000-"],
@@ -2341,7 +2594,7 @@ final class DictationControllerTests: XCTestCase {
         download.start()
         try await waitUntil(seconds: 10) { download.state == .loading || download.isFailed }
         XCTAssertEqual(download.state, .loading, "each drop came after more bytes, so it kept going")
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
     }
 
     func testTheMultilingualDownloadRestartsOnlyAfterALongBackgroundTrip() async throws {
@@ -2375,7 +2628,7 @@ final class DictationControllerTests: XCTestCase {
             [nil, "bytes=1200-"],
             "the suspended transfer resumed from its partial file"
         )
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
     }
 
     func testAMultilingualDownloadThatKeepsFailingSaysWhatHappened() async throws {
@@ -2397,6 +2650,18 @@ final class DictationControllerTests: XCTestCase {
             ParakeetUltraDownload.message(for: URLError(.notConnectedToInternet)),
             "The multilingual model's download stopped. Check your connection and try again."
         )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.stalled(path: "Encoder.mlmodelc", window: 20)),
+            "The multilingual model's download stopped. Check your connection and try again."
+        )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.rateLimited(statusCode: 429, message: "slow down")),
+            "Hugging Face is limiting downloads right now. Try again in a few minutes."
+        )
+        XCTAssertEqual(
+            ParakeetUltraDownload.message(for: DownloadError.invalidArtifact(path: "weight.bin", reason: "short")),
+            "Part of the multilingual model arrived damaged. Try again."
+        )
         XCTAssertTrue(ParakeetUltraDownload.message(for: CocoaError(.fileWriteOutOfSpace)).contains("free space"))
         XCTAssertEqual(ParakeetUltraDownload.backoff(1), 2)
         XCTAssertEqual(ParakeetUltraDownload.backoff(4), 16)
@@ -2409,7 +2674,7 @@ final class DictationControllerTests: XCTestCase {
         UltraStubProtocol.script([.hang(800)])
         let download = model.download(stallLimit: .seconds(30))
         download.start()
-        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder, files: model.files) == 800 }
+        try await waitUntil { ParakeetUltraModel.bytesOnDisk(in: model.folder) == 800 }
 
         await download.stop()
         XCTAssertEqual(download.state, .idle)
@@ -2427,7 +2692,7 @@ final class DictationControllerTests: XCTestCase {
         let partial = model.folder.appendingPathComponent(first.path).appendingPathExtension("partial")
         try FileManager.default.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
         try model.bodies[first.path]!.prefix(1000).write(to: partial)
-        XCTAssertTrue(ParakeetUltraModel.removeUnlessComplete(from: model.folder, files: model.files))
+        XCTAssertTrue(ParakeetUltraModel.removeUnlessComplete(from: model.folder))
         XCTAssertFalse(FileManager.default.fileExists(atPath: model.folder.path), "a part-way download goes")
 
         for file in model.files {
@@ -2435,35 +2700,37 @@ final class DictationControllerTests: XCTestCase {
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try model.bodies[file.path]!.write(to: destination)
         }
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files))
-        XCTAssertFalse(ParakeetUltraModel.removeUnlessComplete(from: model.folder, files: model.files))
-        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder, files: model.files), "a complete one stays")
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder))
+        XCTAssertFalse(ParakeetUltraModel.removeUnlessComplete(from: model.folder))
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: model.folder), "a complete one stays")
     }
 
-    func testParakeetUltrasFilesArePinnedAndComplete() throws {
-        let files = ParakeetUltraModel.files
-        XCTAssertEqual(Set(files.map(\.path)).count, files.count)
-        for model in ["Preprocessor", "Encoder", "Decoder", "JointDecisionv3"] {
-            XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/weights/weight.bin" }, model)
-            XCTAssertTrue(files.contains { $0.path == "\(model).mlmodelc/model.mil" }, model)
-        }
-        XCTAssertTrue(files.allSatisfy { $0.sha256.count == 64 })
-        XCTAssertEqual(ParakeetUltraModel.totalBytes, 632_162_964)
-        for file in files {
-            XCTAssertTrue(ParakeetUltraModel.url(for: file).absoluteString.contains("/resolve/\(ParakeetUltraModel.revision)/"))
-        }
+    func testParakeetUltraUsesFluidAudiosNativeUltraRepoAndDetectsIncompleteBundles() throws {
+        XCTAssertEqual(Repo.parakeetUltra.remotePath, "FluidInference/parakeet-ultra-coreml")
+        XCTAssertEqual(Repo.parakeetUltra.folderName, SpeechModelStore.parakeetUltraFolder)
+        XCTAssertEqual(AsrModelVersion.ultra.blankId, 8192)
+        XCTAssertTrue(AsrModelVersion.ultra.isV3Family)
+        XCTAssertEqual(ParakeetUltraModel.expectedBytes, 632_162_964)
 
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.removeItem(at: root) }
         XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
-        let vocabulary = folder.appendingPathComponent("vocab.json")
-        try Data(#"{"0": "<unk>", "8191": "▁ja"}"#.utf8).write(to: vocabulary)
-        XCTAssertEqual(try ParakeetUltraModel.vocabulary(at: vocabulary), [0: "<unk>", 8191: "▁ja"])
-        XCTAssertEqual(
-            try ParakeetUltraModel.sha256(of: vocabulary),
-            "ec2185c71d79a203174eba2b46e5d20431bdc1d0f275735d1f22f284d1759b24"
-        )
+
+        try ParakeetUltraModel.writeStubCompleteModel(in: folder)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: folder))
+
+        // A lingering `.partial` file marks the folder incomplete even with bundles present.
+        let strayPartial = folder.appendingPathComponent("Encoder.mlmodelc/weights/weight.bin.partial")
+        try Data("p".utf8).write(to: strayPartial)
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
+        try FileManager.default.removeItem(at: strayPartial)
+        XCTAssertTrue(ParakeetUltraModel.isDownloaded(in: folder))
+
+        // Removing the vocabulary file marks the folder incomplete too.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent(ModelNames.ASR.vocabularyFile))
+        XCTAssertFalse(ParakeetUltraModel.isDownloaded(in: folder))
     }
 
     func testTurningMultilingualParakeetOnOrOffPreparesAgainOnceIdle() async throws {
@@ -3051,6 +3318,151 @@ final class DictationControllerTests: XCTestCase {
     }
 
     /// `twice` lets the warm session loop (every 100 ms) look at least twice.
+
+    private func automaticWarmController(_ audio: FakeAudioManager) -> DictationController {
+        let transcriber = ControlledTranscriber()
+        return DictationController(audio: audio, keyboardBridge: KeyboardBridge(defaults: defaults),
+                                  transcriber: transcriber, transcriberFactory: { transcriber },
+                                  autoPrepareOnInit: false)
+    }
+
+    func testAutomaticWarmWaitsForActiveLaunchModelAndGrantedPermission() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.appBecameActive() // The initial scene callback precedes model readiness.
+        XCTAssertEqual(audio.keepaliveStarts, 0)
+        controller.prepareModel()
+        try await settle()
+        for permission in [AVAudioApplication.recordPermission.undetermined, .denied] {
+            audio.recordPermission = permission
+            controller.appBecameActive()
+            XCTAssertEqual(audio.keepaliveStarts, 0)
+        }
+        audio.recordPermission = .granted
+        controller.automaticallyWarmIfNeeded(isSnapshot: true)
+        XCTAssertEqual(audio.keepaliveStarts, 0, "snapshot fixtures must never open the microphone")
+        controller.appBecameActive()
+        controller.appBecameActive()
+        XCTAssertEqual(audio.keepaliveStarts, 1, "duplicate active notifications are harmless")
+        XCTAssertEqual(audio.permissionRequests, 0)
+        controller.endWarmSession()
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(audio.keepaliveStarts, 2, "model preparation finishing in an active scene arms once")
+        controller.endWarmSession()
+        controller.appMovedToBackground()
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(audio.keepaliveStarts, 2)
+        controller.appBecameActive()
+        XCTAssertEqual(audio.keepaliveStarts, 3)
+    }
+
+    func testOnlyManualTurnOffSuppressesAutomaticWarmAndFailureDeactivates() async throws {
+        let audio = FakeAudioManager()
+        audio.recordPermission = .granted
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.prepareModel()
+        try await settle()
+        controller.appBecameActive()
+        controller.turnOffWarmSession()
+        controller.appBecameActive()
+        XCTAssertFalse(controller.keyboardSessionEnabled)
+        controller.appMovedToBackground()
+        controller.appBecameActive()
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+        controller.setWarmSession(.warm(expiresAt: 0, suspendedOnInterruption: false))
+        try await settle(twice: true) // The real expiry loop tears it down.
+        XCTAssertFalse(controller.suppressedAutomaticWarmUntilForeground)
+        XCTAssertFalse(controller.keyboardSessionEnabled)
+        audio.keepaliveShouldThrow = true
+        let deactivations = audio.deactivateCount
+        controller.automaticallyWarmIfNeeded()
+        XCTAssertEqual(audio.deactivateCount, deactivations + 1)
+        XCTAssertEqual(controller.phase, .ready)
+        XCTAssertNil(KeyboardBridge(defaults: defaults).snapshot().message)
+        XCTAssertFalse(controller.suppressedAutomaticWarmUntilForeground)
+        audio.keepaliveShouldThrow = false
+        controller.automaticallyWarmIfNeeded()
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+    }
+
+    func testOnlyAcceptedInAppCaptureArmsWarmCarryover() async throws {
+        let audio = FakeAudioManager()
+        audio.recordPermission = .granted
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.fiveMinutes)
+        controller.prepareModel()
+        try await settle()
+        controller.appBecameActive()
+        controller.endWarmSession() // Expired, with the app still active.
+        for duration in [0.1, 1.0] {
+            audio.nextCaptureDuration = duration
+            controller.startRecording()
+            try await settle()
+            XCTAssertFalse(controller.keyboardSessionEnabled, "capture start never arms carryover")
+            controller.cancelCurrentJob()
+            XCTAssertFalse(audio.isKeepaliveRunning)
+            controller.startRecording()
+            try await settle()
+            controller.finishRecording()
+            XCTAssertEqual(audio.isKeepaliveRunning, duration >= 0.30)
+            try await settle()
+        }
+        controller.setWarmDuration(.off)
+        XCTAssertFalse(audio.isKeepaliveRunning)
+    }
+
+    func testShortcutWarmIsOneShotAndOffStillEndsAnInFlightWarmSession() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        defer { controller.endWarmSession() }
+        controller.setWarmDuration(.off)
+        controller.prepareModel()
+        try await settle()
+        _ = await HexSystemCommandBus.shared.dispatch(.warmSession)
+        try await settle()
+        let bridge = KeyboardBridge(defaults: defaults)
+        XCTAssertTrue(controller.keyboardSessionEnabled)
+        XCTAssertEqual(bridge.warmDuration, .off)
+        XCTAssertFalse(bridge.hasExplicitWarmDuration, "a Shortcut is not a permanent opt-in")
+        controller.startRecording(keyboardJobID: "one-shot")
+        try await settle()
+        controller.finishRecording()
+        XCTAssertTrue(audio.isKeepaliveRunning, "the one-shot warm window survives a capture")
+        try await settle()
+        controller.startRecording()
+        try await settle()
+        controller.selectWarmDuration(.off)
+        controller.finishRecording()
+        XCTAssertFalse(audio.isKeepaliveRunning)
+    }
+
+    func testOnlyBackgroundKeyboardCaptureDelegatesLowerAudio() async throws {
+        let audio = FakeAudioManager()
+        let controller = automaticWarmController(audio)
+        controller.prepareModel()
+        try await settle()
+        for background in [false, true] {
+            if background { controller.appMovedToBackground() } else { controller.appBecameActive() }
+            for keyboardJob in [String?.none, "keyboard"] {
+                audio.captureChangesOtherAudio = !(background && keyboardJob != nil)
+                controller.startRecording(keyboardJobID: keyboardJob, copyToPasteboard: keyboardJob == nil)
+                try await settle()
+                XCTAssertEqual(audio.delegatesLowerAudioToKeyboard, background && keyboardJob != nil)
+                XCTAssertEqual(KeyboardBridge(defaults: defaults).snapshot().appDucksOtherAudio,
+                               audio.captureChangesOtherAudio)
+                controller.cancelCurrentJob()
+                XCTAssertFalse(KeyboardBridge(defaults: defaults).snapshot().appDucksOtherAudio)
+            }
+        }
+    }
+
     private func settle(twice: Bool = false) async throws {
         for _ in 0..<(twice ? 16 : 8) {
             try await Task.sleep(for: .milliseconds(25))
@@ -3069,23 +3481,44 @@ final class DictationControllerTests: XCTestCase {
     }
 }
 
-/// Two small files standing in for Parakeet Ultra's, served by `UltraStubProtocol`.
+/// Complete v3-family `.mlmodelc` stub layout (5,000 bytes total) in a `parakeet-ultra` folder,
+/// served over HTTP byte ranges by `UltraStubProtocol` so `ParakeetUltraDownload` and
+/// `AsrModels.modelsExist(at:version: .ultra)` are exercised together.
 @MainActor
 private struct UltraStubModel {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ultra-\(UUID().uuidString)")
+    struct StubFile: Sendable {
+        let path: String
+        let size: Int
+    }
+
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("ultra-\(UUID().uuidString)", isDirectory: true)
+    var folder: URL { root.appendingPathComponent(SpeechModelStore.parakeetUltraFolder, isDirectory: true) }
     let bodies: [String: Data]
-    let files: [ParakeetUltraModel.File]
+    let files: [StubFile]
 
     init() throws {
+        let mil = Data(#"program() { "@model_path/weights/weight.bin" }"#.utf8) // 46 bytes
+        let coremlData = Data(repeating: 0x01, count: 10)
+        var entries: [(String, Data)] = [
+            ("Encoder.mlmodelc/weights/weight.bin", Data((0..<3000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })),
+            ("Encoder.mlmodelc/coremldata.bin", coremlData),
+            ("Encoder.mlmodelc/model.mil", mil),
+        ]
+        for bundle in ["Preprocessor.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
+            entries.append(("\(bundle)/coremldata.bin", coremlData))
+            entries.append(("\(bundle)/model.mil", mil))
+            entries.append(("\(bundle)/weights/weight.bin", Data(repeating: 0x02, count: 200)))
+        }
+        let usedBytes = entries.reduce(0) { $0 + $1.1.count }
+        let vocabPrefix = #"{"0":"<unk>"}"#
+        let vocabPadding = String(repeating: " ", count: max(0, 5000 - usedBytes - vocabPrefix.utf8.count))
+        entries.append((ModelNames.ASR.vocabularyFile, Data((vocabPrefix + vocabPadding).utf8)))
+
         var bodies: [String: Data] = [:]
-        var files: [ParakeetUltraModel.File] = []
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        for (path, size) in [("Encoder.mlmodelc/weights/weight.bin", 3000), ("parakeet_vocab.json", 2000)] {
-            let body = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ path.count) })
-            try body.write(to: scratch)
+        var files: [StubFile] = []
+        for (path, body) in entries {
             bodies[path] = body
-            files.append(.init(path: path, size: Int64(size), sha256: try ParakeetUltraModel.sha256(of: scratch)))
+            files.append(StubFile(path: path, size: body.count))
         }
         self.bodies = bodies
         self.files = files
@@ -3096,21 +3529,104 @@ private struct UltraStubModel {
         stallLimit: Duration = .seconds(1),
         now: @escaping () -> Date = { Date() }
     ) -> ParakeetUltraDownload {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [UltraStubProtocol.self]
+        let files = self.files
         return ParakeetUltraDownload(
             directory: folder,
-            files: files,
-            base: "https://stub.invalid/model",
-            session: URLSession(configuration: configuration),
+            expectedBytes: 5000,
             stallLimit: stallLimit,
             backoff: { _ in 0 },
-            now: now
+            now: now,
+            transfer: { directory, progress in
+                try await Self.transfer(files: files, to: directory, progress: progress)
+            }
         )
     }
 
+    nonisolated private static func transfer(
+        files: [StubFile],
+        to directory: URL,
+        progress: @escaping @Sendable (Int64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UltraStubProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        for file in files {
+            try Task.checkCancellation()
+            let destination = directory.appendingPathComponent(file.path)
+            if let existing = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.intValue,
+               existing == file.size {
+                continue
+            }
+            let partial = destination.appendingPathExtension("partial")
+            try fm.createDirectory(at: partial.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let offset = (try? fm.attributesOfItem(atPath: partial.path)[.size] as? NSNumber)?.intValue ?? 0
+            var request = URLRequest(url: URL(string: "https://stub.invalid/model/\(file.path)")!)
+            if offset > 0 {
+                request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+            }
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw DownloadError.invalidResponse
+            }
+            if http.statusCode == 429 || http.statusCode >= 500 {
+                throw DownloadError.rateLimited(statusCode: http.statusCode, message: "HTTP \(http.statusCode)")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw DownloadError.downloadFailed(
+                    path: file.path,
+                    underlying: NSError(domain: "HTTP", code: http.statusCode)
+                )
+            }
+            if !fm.fileExists(atPath: partial.path) {
+                fm.createFile(atPath: partial.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: partial)
+            if http.statusCode == 206 {
+                try handle.seekToEnd()
+            } else {
+                try handle.truncate(atOffset: 0)
+            }
+            var buffer = Data()
+            do {
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count >= 200 {
+                        try handle.write(contentsOf: buffer)
+                        buffer.removeAll(keepingCapacity: true)
+                        progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                }
+                try handle.close()
+            } catch {
+                if !buffer.isEmpty {
+                    try? handle.write(contentsOf: buffer)
+                    progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+                }
+                try? handle.close()
+                throw error
+            }
+            if fm.fileExists(atPath: destination.path) {
+                try? fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: partial, to: destination)
+            try? fm.removeItem(at: partial.appendingPathExtension("etag"))
+            progress(ParakeetUltraModel.bytesOnDisk(in: directory))
+        }
+        SpeechModelStore.markComplete(directory)
+    }
+
     func remove() {
-        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: root)
     }
 }
 
@@ -3923,6 +4439,8 @@ private final class FakeAudioSession: AudioSessionControlling {
     }
 
     var calls: [Call] = []
+    var categoryError: Error?
+    var deactivationError: Error?
     var isOtherAudioPlaying = false
     private(set) var category = AVAudioSession.Category.soloAmbient
     private(set) var mode = AVAudioSession.Mode.default
@@ -3959,6 +4477,10 @@ private final class FakeAudioSession: AudioSessionControlling {
         options: AVAudioSession.CategoryOptions
     ) throws {
         calls.append(.category(category, mode, options))
+        if let error = categoryError {
+            categoryError = nil
+            throw error
+        }
         self.category = category
         self.mode = mode
         // iOS adds the active mode's implicit options: `.voiceChat` records
@@ -3978,6 +4500,7 @@ private final class FakeAudioSession: AudioSessionControlling {
 
     func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws {
         calls.append(.active(active, options))
+        if !active, let deactivationError { throw deactivationError }
     }
 
     func setPrefersNoInterruptionsFromSystemAlerts(_ inValue: Bool) throws {
@@ -3994,6 +4517,49 @@ private let wiredHeadset = Microphone(uid: "Wired Headset Microphone", name: "He
 
 @MainActor
 final class AudioSessionSetupTests: XCTestCase {
+    func testBackgroundCategoryRefusalKeepsTheMixingWarmRoute() throws {
+        let session = FakeAudioSession()
+        let audio = SystemAudioManager(session: session)
+        try audio.configureAudioSession(recordingFrom: nil)
+        session.calls.removeAll()
+        session.categoryError = NSError(domain: NSOSStatusErrorDomain, code: 560_557_684)
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        XCTAssertEqual(session.mode, .measurement)
+        XCTAssertEqual(session.categoryOptions, [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+        XCTAssertTrue(session.calls.contains(.active(true, [])))
+        XCTAssertFalse(session.calls.contains(.active(false, .notifyOthersOnDeactivation)))
+    }
+
+    func testVoiceAndBluetoothReleaseBeforeReturningToIdleMixing() throws {
+        let suite = "hex.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let voice = VoiceIsolationSettings(defaults: defaults)
+        for microphone in [MicrophoneChoice.automatic, .bluetooth] {
+            voice.isEnabled = microphone == .automatic
+            let session = FakeAudioSession()
+            let audio = SystemAudioManager(session: session, voiceIsolation: voice)
+            try audio.configureAudioSession(recordingFrom: microphone)
+            XCTAssertTrue(audio.sessionNeedsDeactivationToRestoreOtherAudio)
+            session.calls.removeAll()
+            try audio.configureAudioSession(recordingFrom: nil)
+            XCTAssertEqual(session.calls.first, .active(false, .notifyOthersOnDeactivation))
+            XCTAssertEqual(session.mode, .measurement)
+            XCTAssertEqual(session.categoryOptions, [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker])
+            XCTAssertFalse(audio.sessionNeedsDeactivationToRestoreOtherAudio)
+        }
+    }
+
+    func testFailedDeactivationNeverRestartsKeepaliveOverTheOldRoute() throws {
+        let session = FakeAudioSession()
+        let audio = SystemAudioManager(session: session)
+        try audio.configureAudioSession(recordingFrom: .bluetooth)
+        session.calls.removeAll()
+        session.deactivationError = NSError(domain: NSOSStatusErrorDomain, code: -1)
+        XCTAssertThrowsError(try audio.configureAudioSession(recordingFrom: nil))
+        XCTAssertEqual(session.calls, [.active(false, .notifyOthersOnDeactivation)])
+    }
+
     /// TestFlight build 129 (iOS 27.3): a warm session's dictation began in the background
     /// with the category set again, unchanged, and iOS 27 refused it ("Another app is using
     /// audio"). The category is set only when it changes; a choice that needs another one
@@ -4047,8 +4613,8 @@ final class AudioSessionSetupTests: XCTestCase {
         try audio.configureAudioSession(recordingFrom: nil)
         XCTAssertEqual(
             onSession.calls.filter { if case .category = $0 { true } else { false } }.count,
-            1,
-            "the implicit option doesn't set the category again while the mode stays the same"
+            2,
+            "idle keepalive leaves voiceChat and releases its implicit HFP route"
         )
     }
 
@@ -4245,14 +4811,20 @@ final class AudioSessionSetupTests: XCTestCase {
     }
 
     func testTheKeyboardAsksAudioItsCaptureStoppedToResume() throws {
-        XCTAssertTrue(InterruptedAudio.shouldAskToResume(playingAtStart: true, playingNow: false))
-        XCTAssertFalse(InterruptedAudio.shouldAskToResume(playingAtStart: true, playingNow: true), "audio that mixed kept playing")
-        XCTAssertFalse(InterruptedAudio.shouldAskToResume(playingAtStart: false, playingNow: false), "nothing was playing")
-
         let session = FakeAudioSession()
-        try InterruptedAudio.askToResume(session)
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: false)
+        XCTAssertTrue(session.calls.isEmpty)
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: true)
         XCTAssertEqual(session.calls, [
             .category(.playback, .default, []),
+            .active(true, []),
+            .active(false, .notifyOthersOnDeactivation),
+        ])
+        session.calls.removeAll()
+        session.isOtherAudioPlaying = true
+        try InterruptedAudio.restoreAfterWebCapture(session, playingAtStart: true)
+        XCTAssertEqual(session.calls, [
+            .category(.playback, .default, [.mixWithOthers]),
             .active(true, []),
             .active(false, .notifyOthersOnDeactivation),
         ])

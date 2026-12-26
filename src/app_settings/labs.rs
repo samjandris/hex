@@ -28,6 +28,34 @@ impl CapsLockLight {
     }
 }
 
+/// Which rows lead with an icon under Labs › New settings window.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsRowsIcons {
+    /// Every row that has an icon shows it.
+    #[default]
+    All,
+    /// Only General's groups of unlike rows (Transcription, App, Agents) keep
+    /// theirs; the rest read by their heading.
+    Limited,
+    /// No row shows an icon.
+    None,
+}
+
+impl SettingsRowsIcons {
+    /// Every choice, in the order the window shows them.
+    pub const ALL: [Self; 3] = [Self::All, Self::Limited, Self::None];
+
+    /// The English label the window shows.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Limited => "Limited",
+            Self::None => "None",
+        }
+    }
+}
+
 /// How a normal dictation's text is written (Labs › Dictation style): the
 /// iPhone app's four styles. Every choice is punctuation and case rules
 /// only, with no model.
@@ -100,7 +128,7 @@ impl AppearanceTheme {
     }
 }
 
-/// The `labs` switches (`crate::labs`), each off by default; older Labs features keep their own keys, and retired switches (`labs.enabled`, `labs.playground`, `labs.collapsible_meeting_sections`, `labs.meeting_platform_icons`, `labs.transcribe_files`, `labs.restore_shortcut_default`, `labs.yearly_stats`, `labs.dictate_while_annotating`, `labs.cleanup_tagger`, `labs.cleanup_tagger_v2`, `labs.screen_vocabulary`, `labs.learn_from_corrections`, `labs.live_chapters`, `labs.meeting_import`, `labs.transcript_edits`, `labs.meeting_speaker_names`, and the earlier graduated meeting labs) are ignored.
+/// The `labs` switches (`crate::labs`), each off by default; older Labs features keep their own keys, and retired switches (`labs.enabled`, `labs.playground`, `labs.collapsible_meeting_sections`, `labs.meeting_platform_icons`, `labs.transcribe_files`, `labs.restore_shortcut_default`, `labs.yearly_stats`, `labs.dictate_while_annotating`, `labs.cleanup_tagger`, `labs.cleanup_tagger_v2`, `labs.screen_vocabulary`, `labs.learn_from_corrections`, `labs.live_chapters`, `labs.meeting_import`, `labs.transcript_edits`, `labs.meeting_speaker_names`, `labs.failure_notices`, `labs.confirm_long_cancels`, `labs.meeting_indicator_display`, `labs.calendar_bulk_select`, `labs.paste_last_picker`, `labs.screenshots` and `labs.screen_recording` (migrated once into `labs.capture`), `labs.screenshot_auto_close`, `labs.unified_capture`, and the earlier graduated meeting labs) are ignored.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct LabsSettings {
@@ -109,17 +137,23 @@ pub struct LabsSettings {
     /// Live text with a shorter lookahead, so its words appear sooner at a
     /// little more GPU work (Parakeet buffered streaming).
     pub faster_live_text: bool,
-    /// A failed dictation's explanation beside the HUD for a few seconds.
-    pub failure_notices: bool,
     /// Provisional words in the focused text field as a Wayland input-method
     /// preedit, with the final text committed there (Linux Wayland).
     pub live_typing: bool,
+    /// On Wayland, shortcuts bind through the compositor's `xx-hotkey-v1`
+    /// protocol where it offers it, else the shortcuts portal (Linux; Labs ›
+    /// Compositor shortcuts).
+    pub compositor_shortcuts: bool,
     /// The mode's OpenCode rewrite reads the text around the cursor as
     /// context (macOS); password fields are never read.
     pub cursor_context: bool,
     /// Mouse buttons may be recorded as shortcuts (macOS, issue 209).
     pub mouse_shortcuts: bool,
-    /// The engine unloads the speech model after `unload_idle_minutes` (5, 15 default, 30, 60) unused (issue 442).
+    /// `cancel_hotkey` discards a recording in every trigger mode, not only
+    /// in Toggle: a held Hold capture and a double-tap lock take it too
+    /// (every OS; Labs › Cancel in any mode).
+    pub cancel_any_mode: bool,
+    /// The engine unloads the speech model after `unload_idle_minutes` (1, 5, 15 default, 30, 60) unused (issue 442).
     pub unload_idle: bool,
     pub unload_idle_minutes: u32,
     /// With Release microphone while idle on, the microphone stays open for
@@ -134,6 +168,18 @@ pub struct LabsSettings {
     /// instead of closing it on media playback or after the 20 s burst window;
     /// headset audio stays in call quality while the microphone is open.
     pub keep_bluetooth_mic_warm: bool,
+    /// `hex dictation start|toggle --mic <name>` records that dictation from
+    /// the microphone named, leaving the saved one as it is (macOS; Labs ›
+    /// Pick the microphone from the CLI).
+    pub dictation_mic: bool,
+    /// When the saved microphone opens but delivers only silence, such as a
+    /// wireless receiver whose transmitter is off, that dictation records
+    /// from `backup_microphone_device` instead (macOS; Labs › Backup
+    /// microphone).
+    pub backup_microphone: bool,
+    /// The backup by name, or System default while `None`. One that isn't
+    /// connected falls back to System default.
+    pub backup_microphone_device: Option<String>,
     /// Capture dictation audio directly from connected AirPods over Bluetooth
     /// L2CAP/DoAP on Linux, keeping stereo A2DP playback active without
     /// switching into hands-free call audio (Linux; Labs › AirPods direct
@@ -145,15 +191,30 @@ pub struct LabsSettings {
     pub airpods_stereo: bool,
     /// A pasted dictation stays on the clipboard, not the previous one (macOS and Windows, issue 200).
     pub keep_on_clipboard: bool,
+    /// When dictating into the OpenCode desktop app, paste the dictation's
+    /// audio alongside the words without saving anything to disk (macOS;
+    /// Labs › Paste dictation audio).
+    pub paste_dictation_audio: bool,
     /// A dictation is put on the clipboard and never pasted (macOS and Windows, issue 629).
     pub copy_only: bool,
     /// A dictation pastes into the app its capture started in, bringing it
     /// back to the front if another app came forward meanwhile (macOS).
     pub return_to_app: bool,
+    /// Omnissa Horizon's client gets dictations typed one paced key at a
+    /// time instead of pasted (macOS, issue 3601; Labs › Type into Omnissa
+    /// Horizon).
+    pub horizon_typing: bool,
     /// Spoken "new line", "new paragraph", and "open/close quote" become line breaks and quotes (issue 630).
     pub spoken_formatting: bool,
     /// Filler words such as "um" and "uh" are removed from dictations (issue 631).
     pub filler_words: bool,
+    /// Spoken letters and common tech words take their standard spelling in
+    /// English dictations ("a p i" -> "API", "github" -> "GitHub"; Labs ›
+    /// Tech terms).
+    pub tech_words: bool,
+    /// Italian dictations lose hesitations such as "ehm" and get accent and
+    /// apostrophe slips such as "perchè" respelled (Labs › Clean up Italian).
+    pub italian_cleanup: bool,
     pub clean_up_with_apple_intelligence: bool,
     /// A dictation in a mode that opts in is rewritten into plain, neutral
     /// wording on this Mac instead of the OpenCode rewrite and the cleanup
@@ -171,6 +232,10 @@ pub struct LabsSettings {
     /// Up to four more dictation shortcuts, each with its own activation
     /// mode (`extra_dictation_hotkeys`, macOS).
     pub more_dictation_shortcuts: bool,
+    /// Each extra dictation shortcut names the mode its dictations use, in
+    /// place of the mode matching the app in front (`extra_dictation_hotkeys`,
+    /// macOS).
+    pub shortcut_picks_mode: bool,
     /// `terminal_paste_hotkey` dictates like the dictation shortcut and always pastes
     /// with Ctrl+Shift+V (Windows, Linux).
     pub terminal_paste_shortcut: bool,
@@ -184,6 +249,9 @@ pub struct LabsSettings {
     pub sided_modifier_chords: bool,
     /// In Toggle mode, a press held past the hold threshold dictates until it lifts (macOS, issue 711).
     pub tap_or_hold: bool,
+    /// In Toggle mode, the press that stops a capture keeps audio only
+    /// through itself instead of listening a little longer (macOS, issue 4023).
+    pub toggle_stop_immediately: bool,
     /// Double-tap-only accepts a dictation shortcut without a key: one or
     /// more modifiers, such as Option, Globe, or ⌃⌥ (macOS).
     pub double_tap_modifiers: bool,
@@ -197,6 +265,10 @@ pub struct LabsSettings {
     /// History draws the Dictation stats dialog's headline numbers as one
     /// compact strip above its list; it needs `history_stats` too.
     pub history_stats_strip: bool,
+    /// History's detail card compares a dictation's cleaned text with its
+    /// original transcript, and copies a mode's transformed version of it
+    /// without touching the stored entry (Labs › History actions).
+    pub history_actions: bool,
     pub recent_dictations: bool,
     pub skip_pauses: bool,
     /// Output's Try card offers Vocabulary and Fix this beside its result (issue 989).
@@ -208,6 +280,10 @@ pub struct LabsSettings {
     pub k_quant_models: bool,
     /// The picker's All speech models view offers "Only downloaded models" (issue 1018).
     pub picker_downloaded: bool,
+    /// A proxy that asks for a Windows sign-in (Negotiate or NTLM) gets the
+    /// signed-in user's, so model downloads get through (Windows; Labs ›
+    /// Sign in to proxies with Windows, issue 4131).
+    pub windows_proxy_sign_in: bool,
     /// The ISO section key, left of 1, may be a shortcut on its own (Linux
     /// and macOS, issue 1050).
     pub section_key_alone: bool,
@@ -216,10 +292,17 @@ pub struct LabsSettings {
     pub microphone_key: bool,
     /// Dictations saved to History keep their audio, for Transcribe again (issue 1032).
     pub keep_recordings: bool,
+    /// While Keep recordings is on, only the newest this many dictations
+    /// keep their audio; older ones keep their text. `None` (the default)
+    /// leaves only the recordings' byte cap (issue 4271).
+    pub dictation_audio_max_count: Option<u32>,
     /// A kept recording may be copied from History and the menu bar or tray
     /// as a file on the clipboard; it stores no audio itself.
     pub copy_dictation_audio: bool,
     pub hide_menu_bar_icon: bool,
+    /// A manual launch leaves the window closed even with the Dock icon
+    /// shown; the menu bar icon opens it (Labs > Start in the menu bar).
+    pub start_in_menu_bar: bool,
     /// A Caps Lock press starts and stops dictation, and its light follows
     /// Hex's recording and processing (macOS).
     pub caps_lock_dictation: bool,
@@ -279,9 +362,10 @@ pub struct LabsSettings {
     /// On Wayland, a screen capture asks the desktop for the monitor under the
     /// pointer, and each monitor keeps its own ScreenCast choice (Linux).
     pub annotate_pointer_screen: bool,
-    /// The screenshot shortcut takes an area or a window (macOS); its
-    /// shortcut and folder are `screenshots.*`.
-    pub screenshots: bool,
+    /// Turn on Capture: screenshots, OCR text copy, and screen recording with
+    /// the unified capture bar and 30-second auto-close cards on macOS; screen
+    /// recording on Windows and Linux (Labs › Capture, off by default).
+    pub capture: bool,
     /// A written Annotate capture copies as one light zip file (macOS,
     /// Linux, and Windows).
     pub copy_capture_zip: bool,
@@ -296,6 +380,18 @@ pub struct LabsSettings {
     /// the call's own audio keeps recording and transcribing (macOS; Labs ›
     /// Mute the microphone while recording).
     pub meeting_microphone_mute: bool,
+    /// A meeting recording can pause from its capsule: both tracks go silent
+    /// in place until Resume, so the meeting keeps one transcript (macOS;
+    /// Labs › Pause meeting recordings, issue 4161).
+    pub meeting_pause: bool,
+    /// `hex meetings import <file>` hands an audio file to the running Hex,
+    /// which imports it as Meetings › Import audio… does (macOS; Labs ›
+    /// Import audio from the command line, issue 4169).
+    pub meeting_import_cli: bool,
+    /// While a meeting records, a dictation's capture leaves the microphone
+    /// out of the meeting's track; the call's audio keeps recording (macOS and
+    /// Windows; Labs › Leave dictation out of meetings, issues 4036 and 4106).
+    pub meeting_exclude_dictation: bool,
     /// Hide the elapsed-time timer beside Hex's icon in the menu bar while a
     /// meeting records; the recording icon and the timer inside the menu stay
     /// (macOS; Labs › Hide meeting timer in menu bar).
@@ -310,9 +406,23 @@ pub struct LabsSettings {
     /// `GET /meetings/events?events=lifecycle` (every OS; Labs › Meeting
     /// events for other apps).
     pub meeting_lifecycle_events: bool,
-    /// The meeting recording indicator stays on the display it was dragged
-    /// to, instead of only the primary display (macOS and Windows).
-    pub meeting_indicator_display: bool,
+    /// Tags on recordings: add or remove your own labels on any finished
+    /// meeting, filter the Recordings list by one, and keep them in the
+    /// exported Markdown's YAML frontmatter (every OS; Labs › Meeting tags).
+    pub meeting_tags: bool,
+    /// A finished meeting's saved audio can be transcribed again in another
+    /// language, keeping the old transcript (every OS; Labs › Transcribe
+    /// meetings again).
+    pub meeting_retranscribe: bool,
+    /// Cluster remote speakers by voice in meeting transcripts and imported
+    /// audio as Speaker 1, Speaker 2, and so on, using ephemeral in-RAM
+    /// embeddings that never touch disk (every OS; Labs › Speaker diarization).
+    pub speaker_diarization: bool,
+    /// With Speaker names and Speaker diarization on, voice clusters still
+    /// run after the call app named someone, and a cluster whose clean named
+    /// speech is consistently one person names that person's other lines
+    /// (macOS and Windows; Labs › Name voices from call apps, issue 4473).
+    pub speaker_voice_names: bool,
     /// A meeting's computer audio records one app or one output device
     /// instead of every output (every OS; Labs › Choose meeting audio).
     pub meeting_audio_source: bool,
@@ -344,15 +454,64 @@ pub struct LabsSettings {
     /// MKV file dropped on the window is transcribed and saved as a text file
     /// beside it.
     pub drop_transcribe: bool,
-    /// Holding Paste Last opens a picker of recent dictations and
-    /// annotations, and History lists them together (macOS).
-    pub paste_last_picker: bool,
+    /// A cancelled dictation keeps what was said in History, labeled
+    /// Cancelled, instead of discarding it (macOS; Labs › Keep cancelled
+    /// words).
+    pub keep_cancelled_words: bool,
     /// The Vocabulary sheet imports terms from a CSV file and exports the
     /// list as one (Labs › Vocabulary files).
     pub vocabulary_files: bool,
     /// The menu bar's Vocabulary submenu adds a term or opens the sheet, and
     /// lists the last five saved terms (macOS; Labs › Vocabulary menu).
     pub vocabulary_menu: bool,
+    /// A model that takes no vocabulary (Cohere Transcribe 2, GigaAM,
+    /// SenseVoice, Apple Speech, CTC heads) writes each vocabulary term in
+    /// place of its listed "sounds like" spellings after a whole-clip run, as
+    /// Whisper and Qwen3-ASR runs do (issue 3676; Labs › Misheard as for
+    /// every model). Also read from the key this lab first shipped under.
+    #[serde(alias = "cohere_spellings")]
+    pub vocabulary_spellings: bool,
+    /// After a whole-clip run, names and split compounds a transcript spelled
+    /// another way take their Vocabulary spelling (Labs › Sound-alike
+    /// vocabulary).
+    pub sound_alike_vocabulary: bool,
+    /// Auto picks only among `auto_languages` on a model that can be
+    /// limited (Labs › Only my languages).
+    pub only_my_languages: bool,
+    /// Every settings view in flat groups, with General grouped by job, plainer
+    /// names and one-click controls (Labs › New settings window).
+    /// Also read from the key this lab first shipped under.
+    #[serde(alias = "settings_rows")]
+    pub new_settings_window: bool,
+    /// Labs › New settings window: which rows lead with an icon.
+    #[serde(alias = "settings_rows_icons")]
+    pub new_settings_window_icons: SettingsRowsIcons,
+    /// Labs › New settings window: the agent setup on General is finished
+    /// (a prompt was copied), so its steps fold away.
+    #[serde(alias = "settings_rows_agents_done")]
+    pub new_settings_window_agents_done: bool,
+    /// Labs › Translate: hold `translate_hotkey` to translate a dictation
+    /// into `translate_target` (macOS, with Translate available).
+    pub translate: bool,
+    /// A dictation reads text from the focused window screenshot with local
+    /// OCR and adds it as dictation context (every OS; Labs › Read text from screen).
+    pub local_ocr: bool,
+    /// A read-only Shortcuts pane lists every available keyboard shortcut in
+    /// one place (every OS, dev builds; Labs › Keyboard shortcuts).
+    pub keyboard_shortcuts: bool,
+    /// The window uses the refined navigation layout: an underline rail in
+    /// Labs, drill-in Settings, and anchored split dividers (every OS, dev
+    /// builds; Labs › Refined navigation).
+    pub refined_navigation: bool,
+    /// The languages Labs › Only my languages limits Auto to, as language
+    /// codes, for every model; each model reads the ones it supports, and
+    /// none of them leaves Auto as it was.
+    pub auto_languages: Vec<String>,
+    /// General's speech model picker offers Remote Dictation sources
+    /// (OpenCode Console, Custom API, local OpenCode), listener dictations
+    /// may use the selected remote backend, and full Annotate screen captures
+    /// may use it too (every OS; Labs › Remote dictation).
+    pub remote_dictation: bool,
     /// `hex annotate inspect`, `zoom`, `frames`, and `skill` read a capture
     /// bundle for a coding agent (Labs › Agent tools for captures).
     pub annotate_agent_tools: bool,
@@ -361,8 +520,8 @@ pub struct LabsSettings {
     /// (Labs › Install agent skill from Annotate).
     pub annotate_agent_install: bool,
     /// Pressing the Annotate shortcut while a finished capsule shows Paste,
-    /// with no list open, pastes as clicking Paste does (macOS; Labs ›
-    /// Shortcut pastes a capture).
+    /// with no list open, pastes as clicking Paste does (macOS and Windows;
+    /// Labs › Shortcut pastes a capture).
     pub annotate_shortcut_pastes: bool,
     /// A capture's suggestions lead with the session the last capture of the
     /// same site, terminal folder or app was sent to by hand (Labs › Suggest
@@ -376,14 +535,13 @@ pub struct LabsSettings {
     /// arrow keys, Return and Escape work them (macOS; Labs › Arrow keys
     /// pick a session).
     pub annotate_arrow_suggestions: bool,
-    /// A screenshot card left alone in the corner closes by itself after a
-    /// few seconds, as macOS's own thumbnail does (macOS; Labs › Auto-close
-    /// screenshot cards).
-    pub screenshot_auto_close: bool,
-    /// With Screenshots on, the screenshot and record shortcuts open one picker
-    /// with a capture bar, a finer crosshair, Shift to annotate, and a Trash
-    /// target while dragging a card (macOS; Labs › Unified capture).
-    pub unified_capture: bool,
+    /// A successful Copy in the still screenshot editor closes the editor and
+    /// dismisses the card it came from (macOS; Labs › Close editor after copy).
+    pub screenshot_copy_closes: bool,
+    /// Holding Shift alone while a screen recording runs draws short-lived
+    /// ink as the pointer moves over the recorded area, without a click
+    /// (macOS; Labs › Draw with Shift alone).
+    pub recording_shift_ink: bool,
     /// The local API's `process=global` returns transcripts after Global
     /// mode's output processing.
     pub api_processing: bool,
@@ -403,10 +561,12 @@ pub struct LabsSettings {
     /// end time and title; choosing one with a call link opens it (macOS,
     /// with Meetings on and a calendar connected).
     pub calendar_menu: bool,
-    /// Meetings › Settings › Calendar shows Select all or Deselect all beside
-    /// the Calendars row, so every calendar is included or left out at once
-    /// (macOS).
-    pub calendar_bulk_select: bool,
+    /// Calendar invitations the user hasn't answered stay out of upcoming
+    /// meetings, reminders, and call matching (macOS, issue 4026).
+    pub hide_unanswered_invites: bool,
+    /// Google Meet calls joined from Hex open in the event calendar's
+    /// Google account (`authuser`), when it names one (macOS, issue 4444).
+    pub meet_calendar_account: bool,
     /// The menu bar offers Pause Hex, which makes every capture shortcut
     /// inert until Resume (macOS).
     pub pause_menu: bool,
@@ -435,9 +595,6 @@ pub struct LabsSettings {
     /// field returns to its default.
     #[serde(deserialize_with = "deserialize_phrase")]
     pub stop_phrase_text: String,
-    /// Once a dictation has recorded for 10 seconds, its cancel shortcut asks
-    /// for a second press before it throws the recording away (#2837).
-    pub confirm_long_cancels: bool,
     /// Every normal dictation is signed with `signature_text` on its own line
     /// at the end (every OS).
     pub signature: bool,
@@ -446,6 +603,9 @@ pub struct LabsSettings {
     /// the field returns to its default.
     #[serde(deserialize_with = "deserialize_signature")]
     pub signature_text: String,
+    /// Ends the dictation's line with the signature ("see you soon x") instead
+    /// of putting it on a line of its own.
+    pub signature_same_line: bool,
     /// A spoken phrase inside a normal dictation becomes the clipboard's
     /// text in double quotes before it is pasted (every OS).
     pub clipboard_phrase: bool,
@@ -482,10 +642,25 @@ pub struct LabsSettings {
     /// heatmap are part of Dictation stats now. Never written.
     #[serde(skip_serializing)]
     pub yearly_stats: Option<bool>,
+    /// Retired: `labs.sidebar_search`, read into `new_settings_window` once by the
+    /// `sidebar-search-merge` migration, since the inline sidebar search is
+    /// part of New settings window now. Never written.
+    #[serde(skip_serializing)]
+    pub sidebar_search: Option<bool>,
+    /// Retired: `labs.screenshots`, read into `capture` once by the
+    /// `capture-lab-merge` migration, since screenshots and recording are one
+    /// Capture lab now. Never written.
+    #[serde(skip_serializing)]
+    pub screenshots: Option<bool>,
+    /// Retired: `labs.screen_recording`, read into `capture` once by the
+    /// `capture-lab-merge` migration, since screenshots and recording are one
+    /// Capture lab now. Never written.
+    #[serde(skip_serializing)]
+    pub screen_recording: Option<bool>,
 }
 
 /// The idle times Labs › Free memory when idle offers, in minutes.
-pub const UNLOAD_IDLE_MINUTES: [u32; 4] = [5, 15, 30, 60];
+pub const UNLOAD_IDLE_MINUTES: [u32; 5] = [1, 5, 15, 30, 60];
 
 /// The gap above the Dock or the screen's bottom edge the dictation HUD
 /// keeps while Labs › HUD height is off, in points.
@@ -503,7 +678,39 @@ pub const KEEP_MICROPHONE_OPEN_SECONDS: [u32; 5] = [30, 60, 180, 300, 1_800];
 /// rollup and year heatmap are part of the one lab now.
 pub(super) const YEARLY_STATS_MERGE_MIGRATION: &str = "yearly-stats-merge";
 
+/// The retired Inline settings search lab merged into New settings window:
+/// its sidebar field is part of the one lab now.
+pub(super) const SIDEBAR_SEARCH_MERGE_MIGRATION: &str = "sidebar-search-merge";
+
+/// The retired Screenshots and Screen recording labs merged into Capture:
+/// screenshots, OCR text copy, and screen recording are one lab now.
+pub(super) const CAPTURE_LAB_MERGE_MIGRATION: &str = "capture-lab-merge";
+
 impl AppSettings {
+    /// A saved `labs.screenshots` or `labs.screen_recording` reads into
+    /// `labs.capture` once, so someone who had either on keeps Capture without
+    /// a second switch. A later choice sticks.
+    pub(super) fn migrate_capture_lab(&mut self) {
+        if !self.has_migration(CAPTURE_LAB_MERGE_MIGRATION) {
+            self.labs.capture |=
+                self.labs.screenshots == Some(true) || self.labs.screen_recording == Some(true);
+            self.migrations.push(CAPTURE_LAB_MERGE_MIGRATION.into());
+        }
+        self.labs.screenshots = None;
+        self.labs.screen_recording = None;
+    }
+
+    /// A saved `labs.sidebar_search` reads into `labs.new_settings_window` once, so
+    /// someone who had the inline search on keeps it without a second
+    /// switch. A later choice sticks.
+    pub(super) fn migrate_sidebar_search_lab(&mut self) {
+        if !self.has_migration(SIDEBAR_SEARCH_MERGE_MIGRATION) {
+            self.labs.new_settings_window |= self.labs.sidebar_search == Some(true);
+            self.migrations.push(SIDEBAR_SEARCH_MERGE_MIGRATION.into());
+        }
+        self.labs.sidebar_search = None;
+    }
+
     /// A saved `labs.yearly_stats` reads into `labs.history_stats` once, so
     /// someone who had Yearly stats on keeps their heatmap and all-time
     /// totals without a second switch. A later choice sticks.
@@ -587,51 +794,65 @@ impl Default for LabsSettings {
         Self {
             live_text: false,
             faster_live_text: false,
-            failure_notices: false,
             live_typing: false,
+            compositor_shortcuts: false,
             cursor_context: false,
             mouse_shortcuts: false,
+            cancel_any_mode: false,
             unload_idle: false,
             unload_idle_minutes: 15,
             keep_microphone_open: false,
             keep_microphone_open_seconds: Self::DEFAULT_KEEP_MICROPHONE_OPEN_SECONDS,
             keep_bluetooth_mic_warm: false,
+            dictation_mic: false,
+            backup_microphone: false,
+            backup_microphone_device: None,
             airpods_direct_capture: false,
             airpods_stereo: false,
             keep_on_clipboard: false,
+            paste_dictation_audio: false,
             copy_only: false,
             return_to_app: false,
+            horizon_typing: false,
             spoken_formatting: false,
             filler_words: false,
+            tech_words: false,
+            italian_cleanup: false,
             clean_up_with_apple_intelligence: false,
             neutral_voice: false,
             prompt_rewrite: false,
             skip_short_rewrites: false,
             second_dictation_shortcut: false,
             more_dictation_shortcuts: false,
+            shortcut_picks_mode: false,
             terminal_paste_shortcut: false,
             smart_spacing: false,
             spoken_symbols: false,
             picker_sort_filter: false,
             sided_modifier_chords: false,
             tap_or_hold: false,
+            toggle_stop_immediately: false,
             double_tap_modifiers: false,
             benchmark_details: false,
             parakeet_ultra: false,
             standalone_special_keys: false,
             history_stats: false,
             history_stats_strip: false,
+            history_actions: false,
             recent_dictations: false,
             skip_pauses: false,
             output_fixes: false,
             model_in_place: false,
             k_quant_models: false,
             picker_downloaded: false,
+            windows_proxy_sign_in: false,
             section_key_alone: false,
             microphone_key: false,
             keep_recordings: false,
+            dictation_audio_max_count: None,
             copy_dictation_audio: false,
             hide_menu_bar_icon: false,
+            start_in_menu_bar: false,
             caps_lock_dictation: false,
             caps_lock_light: CapsLockLight::Steady,
             middle_mouse_dictation: false,
@@ -653,24 +874,37 @@ impl Default for LabsSettings {
             yolo_mode: false,
             yolo_mode_apps: Vec::new(),
             drop_transcribe: false,
-            paste_last_picker: false,
+            keep_cancelled_words: false,
             vocabulary_files: false,
             vocabulary_menu: false,
+            vocabulary_spellings: false,
+            sound_alike_vocabulary: false,
+            only_my_languages: false,
+            new_settings_window: false,
+            new_settings_window_icons: SettingsRowsIcons::All,
+            new_settings_window_agents_done: false,
+            translate: false,
+            local_ocr: false,
+            keyboard_shortcuts: false,
+            refined_navigation: false,
+            auto_languages: Vec::new(),
+            remote_dictation: false,
             annotate_agent_tools: false,
             annotate_agent_install: false,
             annotate_shortcut_pastes: false,
             annotate_last_session: false,
             annotate_repeat_send: false,
             annotate_arrow_suggestions: false,
-            screenshot_auto_close: false,
-            unified_capture: false,
+            screenshot_copy_closes: false,
+            recording_shift_ink: false,
             api_processing: false,
             api_timestamps: false,
             speakers_only: false,
             app_model_switching: false,
             model_switch_shortcut: false,
             calendar_menu: false,
-            calendar_bulk_select: false,
+            hide_unanswered_invites: false,
+            meet_calendar_account: false,
             pause_menu: false,
             dictation_menu: false,
             voice_prompt: false,
@@ -679,9 +913,9 @@ impl Default for LabsSettings {
             dictation_style_choice: DictationStyle::Polished,
             stop_phrase: false,
             stop_phrase_text: crate::dictation::stop_phrase::DEFAULT_PHRASE.to_owned(),
-            confirm_long_cancels: false,
             signature: false,
             signature_text: crate::dictation::signature::DEFAULT_TEXT.to_owned(),
+            signature_same_line: false,
             clipboard_phrase: false,
             clipboard_phrase_text: crate::dictation::clipboard_phrase::DEFAULT_PHRASE.to_owned(),
             hold_through_keys: false,
@@ -689,15 +923,21 @@ impl Default for LabsSettings {
             gnome_meeting_capsules: false,
             gnome_annotate: false,
             annotate_pointer_screen: false,
-            screenshots: false,
+            capture: false,
             copy_capture_zip: false,
             stop_any_call_recording: false,
             meeting_api_status: false,
             meeting_microphone_mute: false,
+            meeting_pause: false,
+            meeting_import_cli: false,
+            meeting_exclude_dictation: false,
             hide_meeting_menu_bar_timer: false,
             meet_app_speaker_names: false,
             meeting_lifecycle_events: false,
-            meeting_indicator_display: false,
+            meeting_tags: false,
+            meeting_retranscribe: false,
+            speaker_diarization: false,
+            speaker_voice_names: false,
             meeting_audio_source: false,
             meeting_audio_source_choice: crate::meeting::audio_source::SourceChoice::All,
             meeting_radar: false,
@@ -709,6 +949,9 @@ impl Default for LabsSettings {
             meeting_notes_file: None,
             expire_meeting_audio: None,
             yearly_stats: None,
+            sidebar_search: None,
+            screenshots: None,
+            screen_recording: None,
         }
     }
 }

@@ -148,8 +148,9 @@ final class KeyboardLayoutTests: XCTestCase {
         }
         let layout = KeyboardLayout(width: 402)
         let hex = layout.key(.hex)!
-        XCTAssertEqual(hex.frame.minY, 11, accuracy: 0.001, "the 28 pt mark on the words' line")
-        XCTAssertEqual(hex.hitFrame.minY, 0, accuracy: 0.001, "the room above the mark still presses the key")
+        XCTAssertEqual(hex.frame.size, CGSize(width: 48, height: 34))
+        XCTAssertEqual(hex.frame.minY, 8, accuracy: 0.001, "the 34 pt capsule on the words' line")
+        XCTAssertEqual(hex.hitFrame.minY, 0, accuracy: 0.001, "the room above the capsule still presses the key")
         // Where the words centre in the strip, the band is the whole strip and nothing moved.
         for m in [KeyboardMetrics.landscape, KeyboardMetrics.for(.portrait, posture: .cover), KeyboardMetrics.for(.portrait, posture: .unfoldedTall)] {
             XCTAssertEqual(m.stripTextCenter, m.stripHeight / 2)
@@ -161,14 +162,14 @@ final class KeyboardLayoutTests: XCTestCase {
 
     /// The iPhone Duo: Apple's row pitch for each screen, keycaps starting as far in from the
     /// screen's side as Apple's, and keys filling the width (folded measured on a device, the
-    /// iOS 27.2 simulator for the unfolded screens).
+    /// unfolded screens beside Apple's keyboard in the same field, #3683).
     func testDuoKeysMatchApplesRowsAndEdges() {
         let cases: [(KeyboardLayout, windowInset: CGFloat, pitch: CGFloat, appleEdge: CGFloat)] = [
             // Folded, Apple's keys start 18.5 pt in from the 466 pt cover screen: Hex's start so
             // far in too, whether iOS gives the view the whole screen or an inset platter.
             (KeyboardLayout(width: 452, posture: .cover, windowInset: 7), 7, 56, 18.5),
-            (KeyboardLayout(width: 655, posture: .unfoldedTall, windowInset: 7), 7, 59.7, 19),
-            (KeyboardLayout(width: 801, posture: .unfoldedWide, windowInset: 75), 75, 51.7, 86),
+            (KeyboardLayout(width: 655, posture: .unfoldedTall, windowInset: 7), 7, 63.7, 19),
+            (KeyboardLayout(width: 801, posture: .unfoldedWide, windowInset: 75), 75, 55.1, 86),
         ]
         for (layout, windowInset, pitch, appleEdge) in cases {
             let q = layout.key(.character("q"))!.frame
@@ -185,6 +186,51 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(land.totalHeight, 198)
     }
 
+
+    /// Apple's rows on the unfolded Duo, read off #3683's screenshots beside Apple's keyboard in
+    /// the same field (iOS 27.3, the unfolded screen 951 pt tall and 669 pt turned): where q, a, z
+    /// and space start, their keycap height, and the side inset and gap. Hex's rows landed 14 and
+    /// 13 pt below Apple's, its keycaps 3.6 and 2.7 pt shorter on a pitch 4 pt smaller, which is
+    /// the issue's "shorter … rows spaced slightly closer together". iOS puts a third-party
+    /// keyboard's view 70 and 16 pt above the screen's bottom there, so a keyboard that grows
+    /// upward keeps every row where it is and takes the room from the top, as Apple's fills it.
+    func testUnfoldedDuoRowsSitOnApples() {
+        struct Apple {
+            let posture: KeyboardPosture
+            let width: CGFloat
+            let windowInset: CGFloat
+            /// Where Apple's q, a, z and space keycaps start on the screen.
+            let tops: [CGFloat]
+            let keyHeight: CGFloat
+            let viewBottom: CGFloat
+            let side: CGFloat
+            let gap: CGFloat
+        }
+        let apple = [
+            Apple(posture: .unfoldedTall, width: 669, windowInset: 0,
+                  tops: [637, 701, 764.7, 828.3], keyHeight: 49.3, viewBottom: 881, side: 18, gap: 9),
+            Apple(posture: .unfoldedWide, width: 801, windowInset: 75,
+                  tops: [441.3, 496.7, 551.7, 606.7], keyHeight: 41.4, viewBottom: 653, side: 86, gap: 10),
+        ]
+        for a in apple {
+            let label = "\(a.posture)"
+            let layout = KeyboardLayout(width: a.width, posture: a.posture, windowInset: a.windowInset)
+            let viewTop = a.viewBottom - layout.totalHeight
+            for (row, kind) in [KeyKind.character("q"), .character("a"), .character("z"), .space].enumerated() {
+                let key = layout.key(kind)!.frame
+                XCTAssertEqual(viewTop + key.minY, a.tops[row], accuracy: 2, "\(label) row \(row)")
+                XCTAssertEqual(key.height, a.keyHeight, accuracy: 0.7, "\(label) row \(row) keycap")
+            }
+            let rows = (0..<4).map { r in layout.keys.filter { $0.row == r }.sorted { $0.frame.minX < $1.frame.minX } }
+            // Apple's side inset and gap, read off row 1's first two keys, in screen points.
+            XCTAssertEqual(a.windowInset + rows[0][0].frame.minX, a.side, accuracy: 1.5, label)
+            XCTAssertEqual(rows[0][1].frame.minX - rows[0][0].frame.maxX, a.gap, accuracy: 1, label)
+            // Every row is taller than it was: the issue's complaint is the keyboard's height.
+            XCTAssertGreaterThan(layout.metrics.keyHeight, 39, "\(label) keycaps")
+            XCTAssertEqual(layout.metrics.keyHeight + layout.metrics.rowGap, a.posture == .unfoldedTall ? 63.7 : 55.1, accuracy: 0.001, label)
+        }
+    }
+
     /// Settings › Labs › Join the keyboard when unfolded: off, the unfolded Duo splits as
     /// before; on, one joined keyboard with unfoldedTall's side inset and unfoldedWide's rows.
     func testJoiningTheUnfoldedDuoDrawsOneKeyboard() {
@@ -199,8 +245,8 @@ final class KeyboardLayoutTests: XCTestCase {
                 )
                 XCTAssertFalse(joined.isSplit, describe(joined))
                 XCTAssertEqual(joined.metrics.side, 19, accuracy: 0.001, describe(joined))
-                XCTAssertEqual(joined.metrics.keyHeight, 39, accuracy: 0.001, describe(joined))
-                XCTAssertEqual(joined.metrics.rowGap, 12.7, accuracy: 0.001, describe(joined))
+                XCTAssertEqual(joined.metrics.keyHeight, 41.7, accuracy: 0.001, describe(joined))
+                XCTAssertEqual(joined.metrics.rowGap, 13.4, accuracy: 0.001, describe(joined))
                 XCTAssertEqual(joined.totalHeight, split.totalHeight, accuracy: 0.001, describe(joined))
                 for row in 0..<4 {
                     let keys = joined.keys.filter { $0.row == row }.sorted { $0.hitFrame.minX < $1.hitFrame.minX }
@@ -654,15 +700,29 @@ final class KeyboardLayoutTests: XCTestCase {
     }
 
     func testHexKeySitsAtTheStripsTrailingEdge() {
-        let layout = KeyboardLayout(width: 402)
-        let hex = layout.key(.hex)!
-        XCTAssertEqual(hex.row, -1)
-        // Centred in its 59 pt cell, as Apple's writing tools icon is in its own at the other end.
-        XCTAssertEqual(hex.frame.midX, 402 - 29.5, accuracy: 0.001)
-        XCTAssertEqual(hex.frame.midY, layout.metrics.stripTextCenter, accuracy: 0.001)
-        XCTAssertEqual(layout.stripFrame.maxX, 402 - 59, accuracy: 0.001)
-        XCTAssertEqual(hex.hitFrame.minX, layout.stripFrame.maxX, accuracy: 0.001, "the key takes its whole cell")
-        XCTAssertLessThanOrEqual(layout.stripFrame.maxX, hex.frame.minX)
+        for (width, size, orientation) in [
+            (CGFloat(375), KeyboardPhoneSize.homeButton, KeyboardOrientation.portrait),
+            (402, .regular, .portrait),
+            (440, .large, .portrait),
+            (874, .regular, .landscape),
+        ] {
+            let layout = KeyboardLayout(width: width, orientation: orientation, phoneSize: size)
+            let hex = layout.key(.hex)!
+            XCTAssertEqual(hex.row, -1)
+            XCTAssertEqual(hex.frame.width, 48, accuracy: 0.001)
+            XCTAssertEqual(hex.frame.height, 34, accuracy: 0.001)
+            XCTAssertEqual(hex.frame.midX, width - 29.5, accuracy: 0.001)
+            XCTAssertEqual(hex.frame.midY, layout.metrics.stripTextCenter, accuracy: 0.001)
+            XCTAssertEqual(layout.stripFrame.maxX, width - 59, accuracy: 0.001)
+            XCTAssertEqual(hex.hitFrame.minX, layout.stripFrame.maxX + 4, accuracy: 0.001, "4 pt dead buffer beside the 3rd suggestion")
+            XCTAssertEqual(hex.hitFrame.size, CGSize(width: 55, height: 44))
+            XCTAssertNil(layout.hitTest(CGPoint(x: layout.stripFrame.maxX + 2, y: layout.stripFrame.midY)), "dead zone starts no dictation")
+            XCTAssertLessThanOrEqual(layout.stripFrame.maxX, hex.frame.minX)
+        }
+        XCTAssertEqual(HexKeyControl.markSize(inStrip: true, room: 34), 30, accuracy: 0.001)
+        XCTAssertEqual(HexKeyControl.markSize(inStrip: false, room: 55.5), 25, accuracy: 0.001, "docked iPad mini / 11-inch")
+        XCTAssertEqual(HexKeyControl.markSize(inStrip: false, room: 61.17), 26, accuracy: 0.001, "docked iPad 13-inch")
+        XCTAssertEqual(HexKeyControl.markSize(inStrip: false, room: 42), 22, accuracy: 0.001, "phone keycap")
     }
 
     /// Apple's bar is its icon's 59 pt cell and three equal cells in the rest; Hex's is its key's
@@ -702,6 +762,9 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(hex.row, -1)
         XCTAssertEqual(hex.frame.midX, 29.5, accuracy: 0.001)
         XCTAssertEqual(hex.frame.size, right.key(.hex)!.frame.size)
+        XCTAssertEqual(hex.hitFrame, CGRect(x: 0, y: 0, width: 55, height: 44))
+        XCTAssertEqual(layout.stripFrame.minX - hex.hitFrame.maxX, 4, accuracy: 0.001, "4 pt dead buffer on leading side too")
+        XCTAssertNil(layout.hitTest(CGPoint(x: hex.hitFrame.maxX + 2, y: layout.stripFrame.midY)))
         XCTAssertGreaterThanOrEqual(layout.stripFrame.minX, hex.frame.maxX)
         XCTAssertEqual(layout.stripFrame.maxX, 402, accuracy: 0.001)
         XCTAssertEqual(layout.stripFrame.width, right.stripFrame.width, accuracy: 0.001)
@@ -985,7 +1048,7 @@ final class KeyboardLayoutTests: XCTestCase {
                             )
                             XCTAssertEqual(
                                 on.hasDvorakPunctuationRow,
-                                layer == .letters && letters == .dvorak && field == .text,
+                                layer == .letters && letters == .dvorak,
                                 label
                             )
                             if layer == .letters, letters == .dvorak {
@@ -1128,34 +1191,42 @@ final class KeyboardLayoutTests: XCTestCase {
             (801, .portrait, .unfoldedWide, 75, .regular, nil, true),
             (320, .portrait, .phone, 0, .regular, .floating, false),
         ]
-        var cases: [(KeyboardLayout, KeyboardLayout)] = []
+        var cases: [(off: KeyboardLayout, textOff: KeyboardLayout, on: KeyboardLayout)] = []
         for (width, orientation, posture, inset, phoneSize, pad, joins) in shapes {
             for field in fields {
                 for (globe, emoji) in [(false, false), (true, true)] {
-                    func layout(_ punctuation: Bool) -> KeyboardLayout {
+                    func layout(_ targetField: KeyboardFieldKind, _ punctuation: Bool) -> KeyboardLayout {
                         KeyboardLayout(
-                            width: width, orientation: orientation, field: field, showsGlobe: globe,
+                            width: width, orientation: orientation, field: targetField, showsGlobe: globe,
                             showsEmoji: emoji, language: .english, letters: .dvorak, posture: posture,
                             windowInset: inset, phoneSize: phoneSize, pad: pad,
                             joinsUnfoldedKeyboard: joins, dvorakPunctuation: punctuation
                         )
                     }
-                    cases.append((layout(false), layout(true)))
+                    cases.append((layout(field, false), layout(.text, false), layout(field, true)))
                 }
             }
         }
-        for (off, on) in cases {
+        for (off, textOff, on) in cases {
             let label = describe(on) + " globe=\(on.showsGlobe) emoji=\(on.showsEmoji) joins=\(on.joinsUnfoldedKeyboard)"
             // The split keyboard's bars and keys use SplitGeometry's own gap and width.
             let gap = on.isSplit ? SplitGeometry.gap : on.metrics.gap
             let letterWidth = on.isSplit ? SplitGeometry.keyWidth : on.letterWidth
-            let offSpace = try XCTUnwrap(off.keys.first { $0.row == 3 && $0.kind == .space })
-            let wideEnough = offSpace.frame.width >= 2 * letterWidth + gap
+            let offSpace = try XCTUnwrap(off.keys.first { $0.row == 3 && $0.kind == .space }).frame
+            let expectedSpace: CGRect = if !on.isSplit, on.field == .webSearch {
+                try XCTUnwrap(textOff.keys.first { $0.row == 3 && $0.kind == .space }).frame
+            } else if !on.isSplit, on.field == .url || on.field == .email {
+                CGRect(x: offSpace.minX, y: offSpace.minY, width: offSpace.width + letterWidth + gap, height: offSpace.height)
+            } else {
+                offSpace
+            }
+            let wideEnough = expectedSpace.width >= 2 * letterWidth + gap
             if let semicolon = on.key(.character(";")) {
                 XCTAssertTrue(wideEnough, "\(label): no room for a semicolon")
                 let space = try XCTUnwrap(on.key(.space))
+                XCTAssertEqual(semicolon.frame.minX, expectedSpace.minX, accuracy: 0.001, "\(label): starts at space's start")
                 XCTAssertEqual(semicolon.frame.maxX + gap, space.frame.minX, accuracy: 0.001, "\(label): just left of space")
-                XCTAssertEqual(space.frame.maxX, offSpace.frame.maxX, accuracy: 0.001, "\(label): space ends where it did")
+                XCTAssertEqual(space.frame.maxX, expectedSpace.maxX, accuracy: 0.001, "\(label): space ends where expected")
                 XCTAssertEqual(semicolon.frame.width, letterWidth, accuracy: 0.001, "\(label): a letter wide")
                 XCTAssertEqual(semicolon.frame.height, space.frame.height, accuracy: 0.001, label)
                 XCTAssertEqual(semicolon.shifted, ":", label)
@@ -1179,9 +1250,9 @@ final class KeyboardLayoutTests: XCTestCase {
         }
     }
 
-    /// Adaptive touch learns the punctuated row apart from Apple's Dvorak, and only where that
-    /// row is drawn: a QWERTY keyboard, a non-letter page and a Dvorak URL or email field keep
-    /// every centre they learned with the experiment on.
+    /// Adaptive touch learns the punctuated row apart from Apple's Dvorak: on the joined keyboard,
+    /// text, search, URL and email fields all share the same punctuated key plane when the
+    /// experiment is on; on the split Duo, non-text fields keep Apple's row 1 and their own plane.
     func testDvorakPunctuationOnlyThePunctuatedRowIsItsOwnAdaptiveTouchPlane() throws {
         func plane(_ layout: KeyboardLayout) throws -> UInt64 {
             try XCTUnwrap(AdaptiveTouchGeometry(layout: layout)).key
@@ -1190,11 +1261,26 @@ final class KeyboardLayoutTests: XCTestCase {
         let qwertyOn = KeyboardLayout(width: 402, language: .english, dvorakPunctuation: true)
         XCTAssertEqual(try plane(qwertyOn), try plane(qwerty), "QWERTY doesn't move")
         XCTAssertFalse(qwertyOn.dvorakPunctuation, "the flag means nothing on QWERTY")
-        for field in [KeyboardFieldKind.url, .email] {
+        let apple = KeyboardLayout(width: 402, language: .english, letters: .dvorak)
+        let punctuated = KeyboardLayout(width: 402, language: .english, letters: .dvorak, dvorakPunctuation: true)
+        XCTAssertTrue(punctuated.hasDvorakPunctuationRow)
+        XCTAssertNotEqual(try plane(punctuated), try plane(apple), "the narrower row 1 is its own plane")
+        for field in fields {
             let off = KeyboardLayout(width: 402, field: field, language: .english, letters: .dvorak)
             let on = KeyboardLayout(width: 402, field: field, language: .english, letters: .dvorak, dvorakPunctuation: true)
-            XCTAssertFalse(on.hasDvorakPunctuationRow, "\(field): no row 1 punctuation")
-            XCTAssertEqual(try plane(on), try plane(off), "\(field): its letters are the same plane")
+            XCTAssertFalse(off.hasDvorakPunctuationRow, "\(field) off")
+            XCTAssertTrue(on.hasDvorakPunctuationRow, "\(field) joined keeps row 1 punctuation")
+            XCTAssertEqual(try plane(off), try plane(apple), "\(field) off shares Apple's Dvorak plane")
+            XCTAssertEqual(try plane(on), try plane(punctuated), "\(field) joined shares the punctuated plane")
+
+            let splitOff = KeyboardLayout(width: 801, field: field, language: .english, letters: .dvorak, posture: .unfoldedWide, windowInset: 75)
+            let splitOn = KeyboardLayout(width: 801, field: field, language: .english, letters: .dvorak, posture: .unfoldedWide, windowInset: 75, dvorakPunctuation: true)
+            XCTAssertEqual(splitOn.hasDvorakPunctuationRow, field == .text, "\(field) split")
+            if field == .text {
+                XCTAssertNotEqual(try plane(splitOn), try plane(splitOff))
+            } else {
+                XCTAssertEqual(try plane(splitOn), try plane(splitOff), "\(field) split keeps Apple's row 1")
+            }
         }
         for layer in [KeyboardLayer.numbers, .symbols] {
             let off = KeyboardLayout(width: 402, layer: layer, language: .english, letters: .dvorak)
@@ -1203,10 +1289,137 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertNil(AdaptiveTouchGeometry(layout: on))
             XCTAssertNil(AdaptiveTouchGeometry(layout: off))
         }
-        let apple = KeyboardLayout(width: 402, language: .english, letters: .dvorak)
-        let punctuated = KeyboardLayout(width: 402, language: .english, letters: .dvorak, dvorakPunctuation: true)
-        XCTAssertTrue(punctuated.hasDvorakPunctuationRow)
-        XCTAssertNotEqual(try plane(punctuated), try plane(apple), "the narrower row 1 is its own plane")
+    }
+
+    /// Issue #3405: joined Dvorak with Labs › Dvorak punctuation keys keeps the exact same top-row
+    /// and letter layout across plain text, web search, URL and email fields (one `.` on row 1,
+    /// `/` beside space in URL, `@` beside space in email, and web search matching plain text),
+    /// while joined Dvorak with the experiment off and split Duo Dvorak keep field-specific `.`
+    /// beside space.
+    func testJoinedAndSplitDvorakPunctuationAcrossAllFields() throws {
+        let joinedShapes: [(CGFloat, KeyboardOrientation, KeyboardPosture, CGFloat, KeyboardPhoneSize, KeyboardPadPlacement?, Bool)] = [
+            (375, .portrait, .phone, 0, .homeButton, nil, false),
+            (402, .portrait, .phone, 0, .regular, nil, false),
+            (440, .portrait, .phone, 0, .large, nil, false),
+            (874, .landscape, .phone, 0, .regular, nil, false),
+            (452, .portrait, .cover, 7, .regular, nil, false),
+            (801, .portrait, .unfoldedWide, 75, .regular, nil, true),
+            (320, .portrait, .phone, 0, .regular, .floating, false),
+        ]
+        for (width, orientation, posture, inset, phoneSize, pad, joins) in joinedShapes {
+            func joined(_ field: KeyboardFieldKind, _ punctuation: Bool) -> KeyboardLayout {
+                KeyboardLayout(
+                    width: width, orientation: orientation, field: field, showsEmoji: field.takesWords,
+                    language: .english, letters: .dvorak, posture: posture, windowInset: inset,
+                    phoneSize: phoneSize, pad: pad, joinsUnfoldedKeyboard: joins, dvorakPunctuation: punctuation
+                )
+            }
+            let plainOn = joined(.text, true)
+            let plainUpperFrames = plainOn.keys.filter { $0.row >= 0 && $0.row < 3 }.map(\.frame)
+            let plainUpperKinds = plainOn.keys.filter { $0.row >= 0 && $0.row < 3 }.map(\.kind)
+            for field in fields {
+                let on = joined(field, true)
+                let off = joined(field, false)
+                let label = "\(width)pt \(orientation) \(posture) joins=\(joins) \(field)"
+
+                // Joined + Dvorak punctuation ON: identical rows 0..2 across all 4 fields, one `.` on row 0.
+                XCTAssertFalse(on.isSplit, label)
+                XCTAssertEqual(letters(on, row: 0).joined(), ",.pyfgcrl", label)
+                XCTAssertEqual(letters(on, row: 1).joined(), "aoeuidhtns", label)
+                XCTAssertEqual(letters(on, row: 2).joined(), "qjkxbmwvz", label)
+                XCTAssertEqual(on.keys.filter { $0.row >= 0 && $0.row < 3 }.map(\.frame), plainUpperFrames, "\(label): upper 3 rows stay identical")
+                XCTAssertEqual(on.keys.filter { $0.row >= 0 && $0.row < 3 }.map(\.kind), plainUpperKinds, "\(label): upper 3 rows stay identical")
+                XCTAssertEqual(on.keys.filter { $0.kind == .character(".") }.count, 1, "\(label): single period key")
+                let dotOn = try XCTUnwrap(on.key(.character(".")), label)
+                XCTAssertEqual(dotOn.row, 0, "\(label): period stays on top row")
+                XCTAssertEqual(dotOn.shifted, ">", label)
+                XCTAssertEqual(try XCTUnwrap(on.key(.character(",")), label).row, 0, label)
+
+                let onSpace = try XCTUnwrap(on.key(.space), label)
+                let onRightOfSpace = on.keys
+                    .filter { $0.row == 3 && $0.frame.minX > onSpace.frame.maxX }
+                    .sorted { $0.frame.minX < $1.frame.minX }
+                    .compactMap(\.character)
+                switch field {
+                case .text, .webSearch:
+                    XCTAssertEqual(onRightOfSpace, [], "\(label): no duplicate period beside space")
+                    if on.showsEmoji == plainOn.showsEmoji {
+                        XCTAssertEqual(on.keys, plainOn.keys, "\(label): webSearch matches plain text key-for-key")
+                    }
+                case .url:
+                    XCTAssertEqual(onRightOfSpace, ["/"], "\(label): URL keeps / beside space")
+                case .email:
+                    XCTAssertEqual(onRightOfSpace, ["@"], "\(label): email keeps @ beside space")
+                case .numberPad, .decimalPad:
+                    break
+                }
+                for (i, a) in on.keys.enumerated() {
+                    if a.kind != .emoji {
+                        XCTAssertTrue(a.hitFrame.insetBy(dx: -0.001, dy: -0.001).contains(a.frame), "\(label) \(a.label)")
+                    }
+                    for b in on.keys[(i + 1)...] {
+                        XCTAssertFalse(a.frame.intersects(b.frame), "\(label) \(a.label) × \(b.label)")
+                    }
+                }
+
+                // Joined + Dvorak punctuation OFF: Apple's 7-letter row 1 and standard field punctuation beside space.
+                XCTAssertEqual(letters(off, row: 0).joined(), "pyfgcrl", "\(label) off")
+                XCTAssertNil(off.key(.character(",")), "\(label) off")
+                let offSpace = try XCTUnwrap(off.key(.space), "\(label) off")
+                let offRightOfSpace = off.keys
+                    .filter { $0.row == 3 && $0.frame.minX > offSpace.frame.maxX }
+                    .sorted { $0.frame.minX < $1.frame.minX }
+                    .compactMap(\.character)
+                switch field {
+                case .text:
+                    XCTAssertNil(off.key(.character(".")), "\(label) off")
+                    XCTAssertEqual(offRightOfSpace, [], "\(label) off")
+                case .webSearch:
+                    XCTAssertEqual(offRightOfSpace, ["."], "\(label) off")
+                case .url:
+                    XCTAssertEqual(offRightOfSpace, [".", "/"], "\(label) off")
+                case .email:
+                    XCTAssertEqual(offRightOfSpace, ["@","."], "\(label) off")
+                case .numberPad, .decimalPad:
+                    break
+                }
+            }
+        }
+
+        // Split Duo: plain text puts `,` and `.` on row 1's left half; webSearch, URL and email
+        // keep their field-specific punctuation beside the right space bar.
+        for punctuation in [false, true] {
+            for field in fields {
+                let split = KeyboardLayout(
+                    width: 801, field: field, language: .english, letters: .dvorak,
+                    posture: .unfoldedWide, windowInset: 75, dvorakPunctuation: punctuation
+                )
+                let geom = try XCTUnwrap(split.split)
+                let leftRow0 = split.keys
+                    .filter { $0.row == 0 && $0.frame.midX < geom.middle }
+                    .sorted { $0.frame.minX < $1.frame.minX }
+                    .compactMap(\.character)
+                    .joined()
+                let rightSpace = try XCTUnwrap(split.keys.first { $0.row == 3 && $0.kind == .space && $0.frame.midX > geom.middle })
+                let rightTrailing = split.keys
+                    .filter { $0.row == 3 && $0.frame.minX > rightSpace.frame.maxX }
+                    .sorted { $0.frame.minX < $1.frame.minX }
+                    .compactMap(\.character)
+                if punctuation, field == .text {
+                    XCTAssertEqual(leftRow0, ",.pyfg")
+                    XCTAssertEqual(rightTrailing, [])
+                } else {
+                    XCTAssertEqual(leftRow0, "pyfg")
+                    switch field {
+                    case .text: XCTAssertEqual(rightTrailing, [])
+                    case .webSearch: XCTAssertEqual(rightTrailing, ["."])
+                    case .url: XCTAssertEqual(rightTrailing, [".", "/"])
+                    case .email: XCTAssertEqual(rightTrailing, ["@", "."])
+                    case .numberPad, .decimalPad: break
+                    }
+                }
+            }
+        }
     }
 
     /// Settings › Labs › Comma and period keys changes only an iPhone's letters page in a
@@ -1629,10 +1842,16 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertEqual(ios26[name]!.keys.map(\.frame.minX), today[name]!.keys.map(\.frame.minX), "\(name): the same columns")
             XCTAssertEqual(ios26[name]!.keys.map(\.frame.width), today[name]!.keys.map(\.frame.width), "\(name): the same widths")
         }
-        for name in ["cover", "cover turned", "iPad mini", "SE", "SE turned"] {
+        for name in ["cover", "cover turned", "SE", "SE turned"] {
             XCTAssertEqual(ios26[name]!.keys, today[name]!.keys, "\(name) keeps today's keys")
             XCTAssertEqual(ios26[name]!.totalHeight, today[name]!.totalHeight, name)
         }
+        // The iPad keeps its rows too, and gains the 44 pt of shortcut-bar room iPadOS 26 needed
+        // above the strip (`KeyboardMetrics.padKeepsShortcutBarClear`), so every key moves down
+        // by as much as the keyboard grows and sits as far above the view's bottom as on
+        // iPadOS 27.
+        XCTAssertEqual(ios26["iPad mini"]!.totalHeight - today["iPad mini"]!.totalHeight, KeyboardMetrics.padClearance, accuracy: 0.01)
+        XCTAssertEqual(keysFromBottom(ios26["iPad mini"]!), keysFromBottom(today["iPad mini"]!), "the iPad's rows above the bottom")
         // Rows from the view's bottom, as Apple's sit above where iOS ends a third-party keyboard.
         func rows(_ layout: KeyboardLayout) -> [(CGFloat, CGFloat)] {
             (0..<4).map { row in
@@ -2262,6 +2481,42 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertNil(KeyboardLayout(width: 744, layer: .letters, pad: .docked(.mini)).key(.character(","))?.flick)
     }
 
+    /// Settings › Labs › Numbers on row 1: an iPhone's top-row letters carry 1 to 0 and nothing
+    /// else does — not rows 2 and 3, not the 123 or #+= pages, and not a language whose row 1
+    /// isn't ten letters (Русский's eleven) — and off, no key flicks at all.
+    func testIPhoneRowOneNumbersAreTheTopRowsDigitsOnly() {
+        defer { KeyboardFlicks.onPhone = false }
+        XCTAssertNil(KeyboardLayout(width: 402).key(.character("q"))?.flick, "off by default")
+        XCTAssertFalse(KeyboardLayout(width: 402).flicksHere)
+        KeyboardFlicks.onPhone = true
+        let layout = KeyboardLayout(width: 402)
+        XCTAssertTrue(layout.flicksHere)
+        func rowOne(_ language: KeyboardLanguage = .english, layer: KeyboardLayer = .letters) -> String {
+            KeyboardLayout(width: 402, layer: layer, language: language).keys
+                .filter { $0.row == 0 }
+                .sorted { $0.frame.minX < $1.frame.minX }
+                .compactMap(\.flick)
+                .joined()
+        }
+        XCTAssertEqual(rowOne(), "1234567890")
+        XCTAssertEqual(rowOne(.french), "1234567890", "AZERTY's ten letters")
+        XCTAssertEqual(rowOne(.german), "", "German's ü makes row 1 eleven keys")
+        XCTAssertEqual(rowOne(.russian), "", "eleven letters on row 1")
+        XCTAssertEqual(rowOne(.english, layer: .numbers), "")
+        XCTAssertEqual(rowOne(.english, layer: .symbols), "")
+        XCTAssertEqual(layout.key(.character("w"))?.flick, "2")
+        XCTAssertNil(layout.key(.character("a"))?.flick, "row 2 keeps its letters")
+        XCTAssertNil(layout.key(.character("d"))?.flick)
+        XCTAssertNil(layout.key(.character("v"))?.flick, "row 3 too")
+        XCTAssertNil(layout.key(.delete)?.flick)
+        XCTAssertNil(layout.key(.space)?.flick)
+        XCTAssertFalse(KeyboardLayout(width: 874, orientation: .landscape).flicksHere, "turned, no room for a label and its digit")
+        // A docked iPad still follows Settings › Keyboard › Key flicks, not this switch.
+        KeyboardFlicks.onPhone = false
+        XCTAssertTrue(KeyboardLayout(width: 744, pad: .docked(.mini)).flicksHere)
+        XCTAssertFalse(KeyboardLayout(width: 744, pad: .floating).flicksHere)
+    }
+
     func testAccentMenusOnTheNewKeysStayInside() {
         let keys: [KeyboardLanguage: [String]] = [
             .norwegian: ["å", "ø", "æ", "a", "o"],
@@ -2802,13 +3057,64 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertEqual(q.minX, side, accuracy: 0.001, label)
             XCTAssertEqual(w.minX - q.maxX, gap, accuracy: 0.001, label)
             XCTAssertEqual(layout.key(.delete)!.frame.maxX, screen.width - side, accuracy: 0.001, label)
-            // The strip, Apple's 44 pt bar, under 44 pt kept clear for iPadOS's shortcut bar.
-            XCTAssertEqual(layout.metrics.stripTop, 44, label)
+            // The strip, Apple's 44 pt bar, and above it the room iPadOS 26's shortcut bar needed
+            // (`testPadClearanceIsTheShortcutBarsRoomOnlyOnIOS26`): iPadOS 27 draws that bar above
+            // the keyboard, so on 27 the rows are the whole keyboard and it is Apple's height.
+            XCTAssertEqual(layout.metrics.stripTop, 0, label)
             XCTAssertEqual(layout.stripFrame.height, 44, label)
             XCTAssertFalse(layout.showsBalloons, label)
             XCTAssertNil(layout.balloon(for: layout.key(.character("g"))!), label)
             XCTAssertEqual(KeyboardLayout.height(for: orientation, pad: pad), layout.totalHeight, label)
         }
+    }
+
+
+    /// The 44 pt above a docked iPad's strip is the room iPadOS 26's shortcut bar needed where an
+    /// app drew it over the keyboard's top (Notes on an iPad mini, iPadOS 26.6, TestFlight). On
+    /// iPadOS 27 the bar sits in the platter's own band above the keyboard: in #3744's screenshots
+    /// (Safari on an 11-inch iPad Pro, iPadOS 27.2.1) Hex's 44 pt stayed empty under it, on top of
+    /// its own empty strip and the gap under it. So 26 keeps the room clear and 27 does not, and
+    /// only the space above the strip changes: every key keeps its place counted up from the
+    /// keyboard's bottom, so nothing moves and the keyboard is Apple's height on 27.
+    func testPadClearanceIsTheShortcutBarsRoomOnlyOnIOS26() {
+        defer { KeyboardLanguage.systemMajorVersion = 27 }
+        let cases: [(KeyboardPadPlacement, KeyboardOrientation, CGFloat)] = [
+            (.docked(.mini), .portrait, 744),
+            (.docked(.medium), .portrait, 834),
+            (.docked(.medium), .landscape, 1210),
+            (.docked(.large), .landscape, 1376),
+        ]
+        for (pad, orientation, width) in cases {
+            let label = "\(pad) \(orientation)"
+            KeyboardLanguage.systemMajorVersion = 26
+            let ios26 = KeyboardLayout(width: width, orientation: orientation, showsGlobe: true, showsEmoji: true, pad: pad)
+            KeyboardLanguage.systemMajorVersion = 27
+            let ios27 = KeyboardLayout(width: width, orientation: orientation, showsGlobe: true, showsEmoji: true, pad: pad)
+            XCTAssertEqual(ios26.metrics.stripTop, KeyboardMetrics.padClearance, label)
+            XCTAssertEqual(ios27.metrics.stripTop, 0, label)
+            XCTAssertEqual(ios26.totalHeight - ios27.totalHeight, KeyboardMetrics.padClearance, accuracy: 0.001, label)
+            // The strip is Apple's 44 pt bar either way.
+            XCTAssertEqual(ios26.stripFrame.height, 44, label)
+            XCTAssertEqual(ios27.stripFrame.height, 44, label)
+            // Every key stays where it was, counted up from the keyboard's bottom, and the rows
+            // sit as far above the screen's bottom as Apple's (iPadOS leaves 20 pt there).
+            let screenTop26 = 1210 - 20 - ios26.totalHeight, screenTop27 = 1210 - 20 - ios27.totalHeight
+            for kind in [KeyKind.character("q"), .character("a"), .character("z"), .space, .delete] {
+                let a = ios26.key(kind)!.frame, b = ios27.key(kind)!.frame
+                XCTAssertEqual(a.height, b.height, "\(label) \(kind)")
+                XCTAssertEqual(a.width, b.width, "\(label) \(kind)")
+                XCTAssertEqual(screenTop26 + a.minY, screenTop27 + b.minY, accuracy: 0.001, "\(label) \(kind)")
+            }
+            // The keys now start right under the strip, and the keyboard is 44 pt shorter.
+            let stripAndGap = ios27.metrics.stripHeight + ios27.metrics.stripBottom
+            XCTAssertEqual(ios27.keys.map(\.frame.minY).min() ?? -1, stripAndGap, accuracy: 0.001, label)
+            XCTAssertEqual(ios26.keys.map(\.frame.minY).min() ?? -1, KeyboardMetrics.padClearance + stripAndGap, accuracy: 0.001, label)
+        }
+        // A floating iPad keyboard has no shortcut bar and never kept the room.
+        KeyboardLanguage.systemMajorVersion = 27
+        XCTAssertEqual(KeyboardLayout(width: 320, pad: .floating).metrics.stripTop, 0)
+        // An iPhone is unchanged: no clearance either way.
+        XCTAssertEqual(KeyboardLayout(width: 402).metrics.stripTop, 0)
     }
 
     /// Apple's floating keyboard (the same 320 pt on every iPad): 26 pt keycaps on a 54.3 pt
@@ -2996,8 +3302,8 @@ final class KeyboardLayoutTests: XCTestCase {
                     XCTAssertFalse(a.frame.intersects(b.frame), "\(describe(layout)) \(a.label) × \(b.label)")
                 }
             }
-            // Nothing of Hex's in the room kept clear above a docked strip.
-            if layout.metrics.pad?.isDocked == true {
+            // Nothing of Hex's in the room kept clear above a docked strip, where there is one.
+            if layout.metrics.pad?.isDocked == true, layout.metrics.stripTop > 0 {
                 XCTAssertTrue(layout.keys.allSatisfy { $0.hitFrame.minY >= KeyboardMetrics.padClearance }, describe(layout))
             }
         }
@@ -3064,7 +3370,9 @@ final class KeyboardLayoutTests: XCTestCase {
     /// On, 1 to 0 sit above row 1 on the 123 page's digit columns, 0.85 of a letter row's pitch
     /// tall with the row gap under them: the keyboard grows upward by that pitch (45.05 pt on a
     /// 17 Pro, 34 pt turned) and every other key keeps its place counted from the bottom, which
-    /// is where iOS keeps a keyboard, so the strip moves up with the keyboard's top.
+    /// is where iOS keeps a keyboard, so the strip moves up with the keyboard's top. On the 123
+    /// page, whose row 1 is the digits, the band holds the #+= page's row 1 in the same columns,
+    /// none of it a key the page already has.
     func testNumberRowGrowsTheKeyboardUpwardAndLeavesEveryOtherKeyInPlace() {
         XCTAssertEqual(KeyboardLayout.height(for: .portrait, numberRow: true), 253 + 0.85 * 53, accuracy: 0.001)
         XCTAssertEqual(KeyboardLayout.height(for: .landscape, numberRow: true), 204 + 34, accuracy: 0.001)
@@ -3087,12 +3395,11 @@ final class KeyboardLayoutTests: XCTestCase {
             }
 
             let digits = on.keys.filter(\.isNumberRow)
-            guard on.layer != .numbers else {
-                XCTAssertTrue(digits.isEmpty, "the 123 page's own row 1 is the digits: \(describe(on))")
-                continue
-            }
-            XCTAssertEqual(digits.map(\.label), KeyboardLayout.numberRowDigits, describe(on))
-            XCTAssertEqual(digits.map(\.kind), KeyboardLayout.numberRowDigits.map { .character($0) }, describe(on))
+            let band = on.layer == .numbers ? ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="] : KeyboardLayout.numberRowDigits
+            XCTAssertEqual(digits.map(\.label), band, describe(on))
+            XCTAssertEqual(digits.map(\.kind), band.map { .character($0) }, describe(on))
+            let own = on.keys.filter { !$0.isNumberRow }.compactMap(\.character)
+            XCTAssertTrue(Set(own).isDisjoint(with: band), "nothing in the band twice: \(describe(on))")
             for key in digits {
                 XCTAssertEqual(key.frame.minY, m.stripArea, accuracy: 0.001, describe(on))
                 XCTAssertEqual(key.frame.height, m.numberRowHeight, accuracy: 0.001, describe(on))
@@ -3137,16 +3444,15 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(french.hitTest(CGPoint(x: delete.frame.midX, y: delete.frame.maxY + 1))?.kind, .delete, "AZERTY: delete above return")
     }
 
-    /// With the number row the touch targets still tile the keys with no gaps: the digits take
-    /// the gap under the strip, as row 1 did, and row 1 starts halfway down the gap under them.
-    /// On the 123 page the band stays (the keyboard keeps its height) and its row 1, the same
-    /// digits, reaches up through it, so a tap where a digit was types that digit.
-    func testNumberRowTargetsTileAndThe123PageReachesUpThroughItsBand() {
+    /// With the number row the touch targets still tile the keys with no gaps: the band's keys take
+    /// the gap under the strip, as row 1 did, and row 1 starts halfway down the gap under them,
+    /// on the 123 page too, where the band's symbols take taps above its digits.
+    func testNumberRowTargetsTileOnEveryPage() {
         var generator = SystemRandomNumberGenerator()
         for (layout, _, _) in numberRowLayouts() {
             let area = layout.touchAreaFrame
             XCTAssertEqual(area.minY, layout.metrics.stripArea - layout.rowOneReach, accuracy: 0.001, describe(layout))
-            let top = layout.hasNumberRow && layout.layer != .numbers ? KeyboardLayout.numberRowIndex : 0
+            let top = layout.hasNumberRow ? KeyboardLayout.numberRowIndex : 0
             for key in layout.keys where key.row == top {
                 XCTAssertEqual(key.hitFrame.minY, area.minY, accuracy: 0.001, "\(describe(layout)) \(key.label)")
             }
@@ -3174,7 +3480,8 @@ final class KeyboardLayoutTests: XCTestCase {
             if layout.layer == .numbers, !layout.isSplit {
                 let three = layout.key(.character("3"))!
                 let band = CGPoint(x: three.frame.midX, y: layout.metrics.stripArea + layout.metrics.numberRowHeight / 2)
-                XCTAssertEqual(layout.hitTest(band)?.kind, .character("3"), describe(layout))
+                XCTAssertEqual(layout.hitTest(band)?.kind, .character("{"), describe(layout))
+                XCTAssertEqual(layout.hitTest(CGPoint(x: three.frame.midX, y: three.frame.minY + 1))?.kind, .character("3"), describe(layout))
             }
             for (i, a) in layout.keys.enumerated() {
                 if a.kind != .emoji {
@@ -3187,7 +3494,8 @@ final class KeyboardLayoutTests: XCTestCase {
         }
     }
 
-    /// The Duo's split keyboard splits the number row over row 1's halves: 1 to 5 and 6 to 0.
+    /// The Duo's split keyboard splits the number row over row 1's halves: 1 to 5 and 6 to 0, and
+    /// on the 123 page [ ] { } # and % ^ * + = over its digits.
     func testNumberRowSplitsWithTheKeyboard() {
         let layout = KeyboardLayout(width: 801, showsGlobe: true, posture: .unfoldedWide, windowInset: 75, numberRow: true)
         guard let split = layout.split else { return XCTFail("not split") }
@@ -3196,6 +3504,11 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(digits.filter { $0.frame.midX > split.middle }.map(\.label), ["6", "7", "8", "9", "0"])
         XCTAssertEqual(layout.key(.character("5"))?.frame.maxX ?? 0, split.leftEdge, accuracy: 0.001)
         XCTAssertEqual(layout.key(.character("6"))?.frame.minX ?? 0, split.rightEdge, accuracy: 0.001)
+        let numbers = KeyboardLayout(width: 801, layer: .numbers, showsGlobe: true, posture: .unfoldedWide, windowInset: 75, numberRow: true)
+        let band = numbers.keys.filter(\.isNumberRow)
+        XCTAssertEqual(band.filter { $0.frame.midX < split.middle }.map(\.label), ["[", "]", "{", "}", "#"])
+        XCTAssertEqual(band.filter { $0.frame.midX > split.middle }.map(\.label), ["%", "^", "*", "+", "="])
+        XCTAssertEqual(band.map(\.frame.minX), digits.map(\.frame.minX))
     }
 
     /// Where iOS gives the keyboard less room than it asked for, the number row shrinks with the
@@ -3503,6 +3816,70 @@ final class KeyboardLayoutTests: XCTestCase {
     private func describe(_ layout: KeyboardLayout) -> String {
         "\(layout.width)pt \(layout.orientation) \(layout.layer) \(layout.field) globe=\(layout.showsGlobe) \(layout.language) \(layout.posture)"
     }
+    /// Settings › Labs › No comma key (off by default): Hex's own comma goes and the period
+    /// stays — on the comma and period keys beside the space bar, where the space bar takes the
+    /// comma's width, and on the 123 and #+= pages' punctuation row, which keeps its period.
+    /// With the Lab off every layout is today's, key for key.
+    func testNoCommaKeyTakesTheHexCommaAndKeepsThePeriod() {
+        for layer in [KeyboardLayer.numbers, .symbols] {
+            let on = KeyboardLayout(width: 402, layer: layer, noCommaKey: true)
+            let off = KeyboardLayout(width: 402, layer: layer)
+            XCTAssertFalse(on.keys.contains { $0.label == "," }, "\(layer) keeps no comma")
+            XCTAssertTrue(on.keys.contains { $0.label == "." }, "\(layer) keeps its period")
+            XCTAssertEqual(on.keys.count, off.keys.count - 1, "\(layer): one key fewer")
+            // The row tiles the key area with the four keys it has left.
+            let bottom = on.keys.filter { $0.row == 2 && $0.character != nil }.sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertEqual(bottom.map(\.label), [".", "?", "!", "'"], "\(layer) punctuation row")
+            let was = off.keys.filter { $0.row == 2 && $0.character != nil }.sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertEqual(was.count, 5, "\(layer) had five")
+            // The row keeps its span between the page key and delete, so the four left are wider.
+            XCTAssertEqual(bottom.first?.hitFrame.minX ?? -1, was.first?.hitFrame.minX ?? -2, "\(layer): the row starts where it did")
+            XCTAssertEqual(bottom.last?.hitFrame.maxX ?? -1, was.last?.hitFrame.maxX ?? -2, "\(layer): and ends where it did")
+            XCTAssertGreaterThan(bottom[0].frame.width, was[0].frame.width + 1, "\(layer): the keys take the comma's width")
+            for (a, b) in zip(bottom, bottom.dropFirst()) {
+                XCTAssertEqual(a.hitFrame.maxX, b.hitFrame.minX, accuracy: 0.0001, "\(layer)")
+            }
+        }
+        // Beside the space bar: only the period is drawn, and space has the comma's width.
+        let both = KeyboardLayout(width: 402, commaPeriodKeys: true)
+        let periodOnly = KeyboardLayout(width: 402, commaPeriodKeys: true, noCommaKey: true)
+        XCTAssertNotNil(both.key(.character(",")), "Comma and period keys alone draw both")
+        XCTAssertNil(periodOnly.key(.character(",")), "no comma beside space")
+        XCTAssertNotNil(periodOnly.key(.character(".")), "the period stays")
+        XCTAssertGreaterThan(
+            periodOnly.key(.space)!.frame.width, both.key(.space)!.frame.width + 1,
+            "the space bar takes the comma's width"
+        )
+        // The split Duo: the period on the right half stays, the comma on the left goes.
+        let split = KeyboardLayout(width: 801, posture: .unfoldedWide, windowInset: 75, commaPeriodKeys: true, noCommaKey: true)
+        XCTAssertTrue(split.isSplit)
+        XCTAssertNil(split.key(.character(",")))
+        XCTAssertNotNil(split.key(.character(".")))
+        // Off, the layouts are exactly today's.
+        for width in portraitWidths {
+            for layer in layers {
+                XCTAssertEqual(
+                    KeyboardLayout(width: width, layer: layer, noCommaKey: false).keys,
+                    KeyboardLayout(width: width, layer: layer).keys,
+                    "\(width) \(layer) is unchanged with the Lab off"
+                )
+            }
+        }
+        // On, every keycap stays inside the keyboard and clear of its neighbours.
+        for width in portraitWidths {
+            for layer in layers {
+                let layout = KeyboardLayout(width: width, layer: layer, showsGlobe: true, showsEmoji: true, noCommaKey: true)
+                let bounds = CGRect(x: 0, y: 0, width: layout.width, height: layout.totalHeight)
+                for (i, a) in layout.keys.enumerated() {
+                    XCTAssertTrue(bounds.contains(a.frame), describe(layout) + " \(a.label)")
+                    for b in layout.keys[(i + 1)...] {
+                        XCTAssertFalse(a.frame.intersects(b.frame), describe(layout) + " \(a.label) × \(b.label)")
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 @MainActor
@@ -3748,6 +4125,21 @@ final class FullKeyboardSettingsTests: XCTestCase {
         XCTAssertFalse(settings.joinsKeyboardWhenUnfolded)
     }
 
+
+    /// Settings › Labs › Hold space to dictate is off by default, keeps its App Group key
+    /// (`experiments.holdSpaceDictates`), and `--experiment-hold-space-dictates` turns it on.
+    func testHoldSpaceDictatesIsOffByDefault() throws {
+        let suite = "FullKeyboardSettingsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertFalse(settings.holdSpaceDictates)
+        XCTAssertFalse(FullKeyboardSettings(defaults: nil).holdSpaceDictates, "without the App Group")
+        settings.applyLaunchArguments(["HEX", FullKeyboardSettings.holdSpaceDictatesLaunchArgument])
+        XCTAssertTrue(settings.holdSpaceDictates)
+        XCTAssertEqual(defaults.object(forKey: "experiments.holdSpaceDictates") as? Bool, true)
+    }
+
     /// Settings › Labs › Dvorak punctuation keys is off by default, keeps its App Group
     /// key, and `--experiment-dvorak-punctuation` turns it on.
     func testDvorakPunctuationIsOffByDefault() throws {
@@ -3760,6 +4152,20 @@ final class FullKeyboardSettingsTests: XCTestCase {
         settings.applyLaunchArguments(["HEX", FullKeyboardSettings.dvorakPunctuationLaunchArgument])
         XCTAssertTrue(settings.dvorakPunctuation)
         XCTAssertEqual(defaults.object(forKey: "experiments.dvorakPunctuation") as? Bool, true)
+    }
+
+    /// Settings › Labs › No comma key is off by default, keeps its App Group key
+    /// (`experiments.noCommaKey`), and `--experiment-no-comma-key` turns it on.
+    func testNoCommaKeyIsOffByDefault() throws {
+        let suite = "FullKeyboardSettingsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertFalse(settings.noCommaKey)
+        XCTAssertFalse(FullKeyboardSettings(defaults: nil).noCommaKey, "without the App Group")
+        settings.applyLaunchArguments(["HEX", FullKeyboardSettings.noCommaKeyLaunchArgument])
+        XCTAssertTrue(settings.noCommaKey)
+        XCTAssertEqual(defaults.object(forKey: "experiments.noCommaKey") as? Bool, true)
     }
 
     /// Settings › Labs › Comma and period keys is off by default, keeps its App Group
@@ -3788,6 +4194,53 @@ final class FullKeyboardSettingsTests: XCTestCase {
         settings.applyLaunchArguments(["HEX", FullKeyboardSettings.quickAccentsLaunchArgument])
         XCTAssertTrue(settings.quickAccents)
         XCTAssertEqual(defaults.object(forKey: "experiments.quickAccents") as? Bool, true)
+    }
+
+    /// Settings › Labs › Punctuation on the period key: a held period offers `?` and `!` after
+    /// `…` (SwiftKey's list, and what Android's period already holds), where Apple's holds none;
+    /// the Spanish `?` and `!` keys keep their ¿ and ¡, another key's holds nothing changes, and
+    /// the period loses Apple's own arrangement so the four options open as one list.
+    func testPeriodPunctuationAddsQuestionAndExclamationToTheHeldPeriod() {
+        XCTAssertEqual(AccentCatalog.options(for: ".", uppercase: false), [".", "…"], "off, as Apple's")
+        XCTAssertNotNil(AccentCatalog.arrangement(for: ".", uppercase: false), "Apple's . … callout")
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, periodPunctuation: true),
+            [".", "…", "!", "?"]
+        )
+        XCTAssertNil(
+            AccentCatalog.arrangement(for: ".", uppercase: false, periodPunctuation: true),
+            "four options open from the key toward the middle"
+        )
+        XCTAssertEqual(
+            AccentCatalog.options(for: ".", uppercase: false, language: .swedish, periodPunctuation: true),
+            [".", "…", "!", "?"]
+        )
+        for other in ["?", "!", ",", "…"] {
+            XCTAssertEqual(
+                AccentCatalog.options(for: other, uppercase: false, language: .spanish, periodPunctuation: true),
+                AccentCatalog.options(for: other, uppercase: false, language: .spanish),
+                "\(other) keeps its own holds"
+            )
+        }
+        XCTAssertEqual(
+            AccentCatalog.options(for: "e", uppercase: false, periodPunctuation: true),
+            AccentCatalog.options(for: "e", uppercase: false),
+            "letters are unchanged"
+        )
+    }
+
+    /// Settings › Labs › Punctuation on the period key is off by default, keeps its App Group key
+    /// (`experiments.periodPunctuation`), and `--experiment-period-punctuation` turns it on.
+    func testPeriodPunctuationIsOffByDefault() throws {
+        let suite = "FullKeyboardSettingsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertFalse(settings.periodPunctuation)
+        XCTAssertFalse(FullKeyboardSettings(defaults: nil).periodPunctuation, "without the App Group")
+        settings.applyLaunchArguments(["HEX", FullKeyboardSettings.periodPunctuationLaunchArgument])
+        XCTAssertTrue(settings.periodPunctuation)
+        XCTAssertEqual(defaults.object(forKey: "experiments.periodPunctuation") as? Bool, true)
     }
 
     /// Hex's number pad sits on Apple's columns (iOS 26.5 and 27.2 simulators: 4.67, 126.33, 6,

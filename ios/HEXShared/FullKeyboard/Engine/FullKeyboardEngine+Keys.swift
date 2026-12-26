@@ -6,14 +6,18 @@ import UIKit
 @MainActor
 extension FullKeyboardEngine {
     /// The letter keys Spatial autocorrect scores taps against: this layout's, moved by
-    /// `tapOffsets`; with Adaptive touch on, by its personal centres instead (none while it
-    /// has too little evidence), with the others beside them as the baseline no correction
-    /// may go past (`AutocorrectEngine.decoderBaselineKeys`). Off the letters page the last
-    /// letters page's stay: a closing mark from the 123 page still reads the word's taps
-    /// ("ofthe." -> "of the.").
+    /// `tapOffsets`; once Adaptive touch has a profile in use, by its personal centres
+    /// instead, with the others beside them as the baseline no correction may go past
+    /// (`AutocorrectEngine.decoderBaselineKeys`). Until it has one (too little evidence, a
+    /// typist who lands on the centres, a grip it doesn't know) the keys read exactly as with
+    /// it off: it is on for everyone, and must cost no one what Learn how I type already
+    /// learned. Off the letters page the last letters page's stay: a closing mark from the
+    /// 123 page still reads the word's taps ("ofthe." -> "of the.").
     func syncDecoderKeys() {
+        hitOffsets = [:]
         guard let keys = TypingDecoder.Keys(layout: layout, offsets: tapOffsets) else { return }
-        guard let adaptive = adaptiveTouch?.offsets(for: layout),
+        autocorrect.decoderGeometricKeys = tapOffsets.isEmpty ? keys : TypingDecoder.Keys(layout: layout)
+        guard let adaptive = adaptiveTouch?.offsets(for: layout), !adaptive.isEmpty,
               let personal = TypingDecoder.Keys(layout: layout, offsets: adaptive) else {
             autocorrect.decoderKeys = keys
             autocorrect.decoderBaselineKeys = nil
@@ -21,6 +25,59 @@ extension FullKeyboardEngine {
         }
         autocorrect.decoderKeys = personal
         autocorrect.decoderBaselineKeys = personal == keys ? nil : keys
+        if adaptiveHitTest { hitOffsets = adaptive }
+    }
+
+    /// How much of a personal centre's offset the hit test uses, how far past a key's hit
+    /// frame (in key pitches) a touch may be read as that key, and by how many nats the
+    /// neighbour's centre must fit the touch better than the centre of the key under it.
+    static let hitShrink: CGFloat = 0.75
+    static let hitReach: CGFloat = 0.2
+    static let hitMargin = 0.5
+
+    private static func letter(of key: KeyboardKey) -> Character? {
+        guard !key.isNumberRow, let c = key.character, c.count == 1, let letter = c.first, letter.isLetter else { return nil }
+        return letter
+    }
+
+    /// Labs › Shift key targets (`adaptiveHitTest`): the letter key a touch at `point` is read as when
+    /// your own centres (Adaptive touch, three quarters of each offset) put it nearer a
+    /// neighbouring letter than the key under it, `stock`. Anchored: only a touch within
+    /// `hitReach` of the neighbour's hit frame can move, so the middle of every key always
+    /// types that key, whatever was learned, and with no profile in use nothing moves at
+    /// all. The letter odds still have the last word (`key(at:)`), and a touch read this
+    /// way teaches nothing, as one the letter odds claimed (`ActiveTouch.claimed`).
+    func personalKey(at point: CGPoint, stock: KeyboardKey) -> KeyboardKey? {
+        guard adaptiveHitTest, !hitOffsets.isEmpty, layerState.layer == .letters, Self.letter(of: stock) != nil,
+              let pitch = autocorrect.decoderKeys?.pitch, pitch.width > 0, pitch.height > 0 else { return nil }
+        let spread = TypingDecoder.Parameters()
+        let sx = pitch.width * CGFloat(spread.sigmaX), sy = pitch.height * CGFloat(spread.sigmaY)
+        func cost(_ key: KeyboardKey, shifted: Bool) -> Double {
+            let offset = shifted ? (Self.letter(of: key).flatMap { hitOffsets[$0] } ?? .zero) : .zero
+            let dx = (point.x - key.frame.midX - Self.hitShrink * offset.dx) / sx
+            let dy = (point.y - key.frame.midY - Self.hitShrink * offset.dy) / sy
+            return Double(0.5 * (dx * dx + dy * dy))
+        }
+        let personalStock = cost(stock, shifted: true)
+        let stockStock = cost(stock, shifted: false)
+        var best = stock
+        var bestCost = personalStock - Self.hitMargin
+        for other in layout.keys where other.kind != stock.kind && Self.letter(of: other) != nil {
+            let dx = max(other.hitFrame.minX - point.x, 0, point.x - other.hitFrame.maxX)
+            let dy = max(other.hitFrame.minY - point.y, 0, point.y - other.hitFrame.maxY)
+            guard dx <= Self.hitReach * pitch.width, dy <= Self.hitReach * pitch.height else { continue }
+            let fit = cost(other, shifted: true)
+            // On staggered rows a corner of `stock`'s flat hitFrame can already sit closer to
+            // `other`'s unshifted centre (e.g. `i`'s lower-left corner vs `j`). Compare against
+            // any pre-existing stock advantage so zero/irrelevant offsets never move a border.
+            let stockAdvantage = max(0, stockStock - cost(other, shifted: false))
+            guard personalStock - fit > stockAdvantage + Self.hitMargin else { continue }
+            if fit < bestCost {
+                best = other
+                bestCost = fit
+            }
+        }
+        return best.kind == stock.kind ? nil : best
     }
 
     /// Hands the layout and shift to typing logs, which writes a line when either changed.
@@ -28,13 +85,16 @@ extension FullKeyboardEngine {
         typingLog?.keyboardState(layout: layout, shift: shift, cause: cause)
     }
 
-    /// Whether a finger going down at `point`, in the strip's bottom 8 pt rim just above row 1,
-    /// belongs to the keys while you type (a key is down, or one went down or came up within
-    /// `stripTouchGuard`). Keeps the 25 pt suggestion label centerline free for picks.
+    /// Whether a finger going down at `point`, in the strip's bottom rim just above row 1 (8 pt
+    /// under suggestions, 6 pt under the Hex cell), belongs to the keys while you type (a key is
+    /// down, or one went down or came up within `stripTouchGuard`). Keeps the 25 pt centerline free.
     func takesStripTouch(at point: CGPoint) -> Bool {
         let strip = layout.stripFrame
-        guard point.y < layout.touchAreaFrame.minY, point.y >= strip.maxY - 8,
-              point.x >= strip.minX, point.x < strip.maxX else { return false }
+        let bar = layout.stripBarFrame
+        let inSuggestions = point.x >= strip.minX && point.x < strip.maxX
+        let rimTop = inSuggestions ? strip.maxY - 8 : bar.maxY - 6
+        guard point.y < layout.touchAreaFrame.minY, point.y >= rimTop,
+              point.x >= bar.minX, point.x < bar.maxX else { return false }
         if !touches.isEmpty { return true }
         guard let last = lastKeyTouchAt else { return false }
         let elapsed = clock() - last
@@ -89,7 +149,8 @@ extension FullKeyboardEngine {
     /// claims a row-1 letter's.
     func key(at point: CGPoint) -> KeyboardKey? {
         let point = pointOnKeys(point)
-        guard let key = layout.hitTest(point) else { return nil }
+        guard let stock = layout.hitTest(point) else { return nil }
+        let key = personalKey(at: point, stock: stock) ?? stock
         guard key.character != nil, !key.isNumberRow, let model = letterOdds, layerState.layer == .letters,
               field.takesWords, autocorrect.isEnabled, target.autocorrectionType != .no,
               shift.state != .locked, model.language == language.rawValue else { return key }
@@ -97,7 +158,7 @@ extension FullKeyboardEngine {
         let near = layout.keys.filter {
             $0.character != nil && !$0.isNumberRow && $0.kind != key.kind && Self.distance(from: point, to: $0.hitFrame) < reach
         }
-        guard !near.isEmpty, let continuations = continuationMass(model) else { return key }
+        guard !near.isEmpty, let continuations = continuationMass(model, computeIfMissing: true) else { return key }
         // An accented letter without a key of its own is typed from its base letter's (é from e).
         var mass = [Double](repeating: 0, count: continuations.count)
         let keyed = Set(layout.keys.compactMap { key in
@@ -125,6 +186,28 @@ extension FullKeyboardEngine {
         return best
     }
 
+    /// The word list's next-letter frequencies after the word being typed, or nil when they
+    /// can't help: inside something that isn't a word, or a word the list doesn't have.
+    func continuationMass(_ model: TypingDecoderModel, computeIfMissing: Bool = false) -> [Double]? {
+        guard model === letterOdds else { return nil }
+        let before = typingContext ?? ""
+        let token = AutocorrectEngine.currentToken(in: before)
+        if token == nil, let last = before.last, last.isLetter || last.isNumber || last == "'" { return nil }
+        guard let prefix = model.encode((token ?? "").lowercased()) else { return nil }
+        if prefix.isEmpty {
+            if let cached = wordStartMass { return cached }
+            guard computeIfMissing else { return nil }
+            let mass = model.continuations(after: [])
+            wordStartMass = .some(mass)
+            return mass
+        }
+        if let cache = continuationCache, cache.prefix == prefix { return cache.mass }
+        guard computeIfMissing else { return nil }
+        let mass = model.continuations(after: prefix)
+        continuationCache = (prefix, mass)
+        return mass
+    }
+
     /// Whether a shift press goes down while another finger holds an uncommitted space or
     /// delete: Caps Lock stays on through that quick rollover, as Apple's does.
     func capsLockHoldsThroughRollover(for key: KeyboardKey) -> Bool {
@@ -142,7 +225,8 @@ extension FullKeyboardEngine {
               let space = layout.hitTest(point), space.kind == .space else { return nil }
         let dx = point.x - touch.downPoint.x
         let dy = point.y - touch.downPoint.y
-        guard dy >= 8, dy > abs(dx) else { return nil }
+        let minDY: CGFloat = isMidTappedWord ? 14 : 8
+        guard dy >= minDY, dy > abs(dx) else { return nil }
         var retargeted = touch
         retargeted.claimed = false
         retargeted.key = space

@@ -12,7 +12,7 @@ extension FullKeyboardView {
     func setRecording(_ recording: Bool) {
         showsRecording = recording
         dismissStyleMenu()
-        if recording { closeEmojiPanel(); hideModelNotice() }
+        if recording { closeEmojiPanel(); closeClipboardPanel(); hideModelNotice() }
         let animated = window != nil
         let travels = animated && !StripMotion.reduced && engine.layout.key(.hex).map { $0.row < 0 } == true
         stripView.holdsStill = recording || recordingPanel != nil
@@ -42,6 +42,7 @@ extension FullKeyboardView {
                 // Masked away, the words would still take touches.
                 guard let self, self.showsRecording else { return }
                 self.stripView.isHidden = true
+                self.closeTools(animated: false)
             })
             StripMotion.animate(StripMotion.settle, fresh: fresh) { panel.setControls(shown: true) }
             StripMotion.animate(StripMotion.settleExit, {
@@ -64,11 +65,13 @@ extension FullKeyboardView {
             }
             guard travels else {
                 endReveal(panel)
+                closeTools(animated: false)
                 fade(in: [stripView, hexKey], out: [panel], duration: animated ? StripMotion.reducedFade : 0, after: finish)
                 return
             }
             stripView.isHidden = false
             stripView.alpha = 1
+            closeTools(animated: false)
             let fresh = beginReveal(panel)
             if fresh {
                 UIView.performWithoutAnimation { placeReveal(open: true, panel: panel) }

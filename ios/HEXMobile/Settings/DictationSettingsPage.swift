@@ -87,6 +87,11 @@ struct DictationSettingsPage: View {
         return CustomVocabularySettings().isEnabled
     }
 
+    private var cleanupOn: Bool {
+        _ = revision
+        return CleanupTaggerSettings().isEnabled
+    }
+
     var body: some View {
         SettingsPageScaffold(title: "Dictation", startsAt: opensAtSpeechModel ? Self.speechModelRow : nil) {
             SettingsCard {
@@ -190,7 +195,7 @@ struct DictationSettingsPage: View {
 
             // While the keyboard records by itself (iOS 26 and later): one 3-way choice for live
             // words instead of two interacting switches.
-            if #available(iOS 26.0, *), speechModel != .chatGPT {
+            if #available(iOS 26.0, *) {
                 SettingsCard {
                     SettingsAdaptiveRow(
                         title: String(localized: "Live words"),
@@ -225,9 +230,26 @@ struct DictationSettingsPage: View {
                             } else {
                                 CleanupV3Engine.shared.unload()
                             }
+                            if CleanupTaggerSettings().inKeyboard {
+                                CleanupV3Engine.shared.syncKeyboardModel()
+                            }
                         }
                     )
                 )
+
+                if cleanupOn {
+                    // The model is 30 MB, so it says where its download stands and lets a
+                    // cellular-only iPhone get it.
+                    CleanupV3ModelStatus(download: CleanupV3Download.shared)
+
+                    Text("To use the full English model without keeping the mic warm, turn on Full cleanup in keyboard in Labs.")
+                        .font(.footnote)
+                        .foregroundStyle(HexTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                        .accessibilityIdentifier("cleanup-tagger-detail")
+                }
 
                 SettingsDivider()
 
@@ -251,40 +273,39 @@ struct DictationSettingsPage: View {
             }
 
             SettingsCard {
-                if speechModel != .chatGPT {
-                    SettingsToggleRow(
-                        title: String(localized: "Speech model in keyboard"),
-                        detail: keyboardParakeetFits
-                            ? String(localized: "Until it's ready, the keyboard uses Apple's speech recognition")
-                            : String(localized: "Needs an iPhone with 6 GB of memory or more"),
-                        isOn: $keyboardParakeet
-                    )
-                    .disabled(!keyboardParakeetFits)
+                SettingsToggleRow(
+                    title: String(localized: "Speech model in keyboard"),
+                    detail: keyboardParakeetFits
+                        ? String(localized: "Until it's ready, the keyboard uses Apple's speech recognition")
+                        : String(localized: "Needs an iPhone with 6 GB of memory or more"),
+                    isOn: $keyboardParakeet
+                )
+                .disabled(!keyboardParakeetFits)
 
+                // Where the iPhone has the memory for either model (the switch above says why not).
+                if keyboardParakeetFits {
                     SettingsDivider()
-                }
 
-                SpeechModelChoiceRow(choice: speechModel) { choice in
-                    choice.select()
-                    withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
-                        speechModel = SpeechModelChoice.current
+                    SpeechModelChoiceRow(choice: speechModel) { choice in
+                        choice.select()
+                        withAnimation(HexMotion.settleAnimation(reduceMotion: reduceMotion)) {
+                            speechModel = SpeechModelChoice.current
+                        }
+                    }
+
+                    if speechModel == .multilingual {
+                        MultilingualModelStatus(
+                            download: dictation.multilingualDownload,
+                            retry: { dictation.retryMultilingualParakeet() },
+                            turnOff: { SpeechModelChoice.english.select(); speechModel = .english },
+                            useMobileData: { dictation.useMobileDataForMultilingualParakeet() }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
                     }
                 }
 
-                if speechModel == .chatGPT {
-                    ChatGPTAccountRow()
-                } else if speechModel == .multilingual {
-                    MultilingualModelStatus(
-                        download: dictation.multilingualDownload,
-                        retry: { dictation.retryMultilingualParakeet() },
-                        turnOff: { SpeechModelChoice.english.select(); speechModel = .english },
-                        useMobileData: { dictation.useMobileDataForMultilingualParakeet() }
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
-                }
-
-                if keyboardParakeet && speechModel != .chatGPT {
+                if keyboardParakeet {
                     KeyboardParakeetStatus(
                         download: KeyboardParakeetDownload.shared,
                         multilingual: speechModel == .multilingual,
@@ -300,7 +321,7 @@ struct DictationSettingsPage: View {
             SettingsSectionHeader(title: "Microphone")
 
             SettingsCard {
-                // Hidden where the keyboard dictates by itself and it would say Off.
+                // Available on every iOS version; Off remains the iOS 26+ default.
                 if keepsWarmRow || dictation.showsKeepMicWarm {
                     VStack(alignment: .leading, spacing: 4) {
                         SettingsAdaptiveRow(title: String(localized: "Keep mic warm")) {
@@ -319,7 +340,7 @@ struct DictationSettingsPage: View {
                         // A privacy point too: the microphone stays open for the time picked.
                         // Under the row, full width: beside the four segments it wrapped to three
                         // lines.
-                        Text("Keeps the mic open after a dictation so the next starts at once")
+                        Text("A duration warms the mic when you open Hex, so keyboard dictation starts at once and your music keeps playing. Shows iOS’s orange mic indicator while active.")
                             .font(.footnote)
                             .foregroundStyle(HexTheme.textMuted)
                             .fixedSize(horizontal: false, vertical: true)

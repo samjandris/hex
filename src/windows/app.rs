@@ -330,7 +330,12 @@ impl WindowsDesktopHost {
     /// Setup is ready, so the tour's practice can dictate, or the tour
     /// finished without a model.
     fn setup_done(&self) -> bool {
-        crate::desktop::onboarding::status(&self.settings.transcription).ready()
+        let status = crate::desktop::onboarding::status(&self.settings.transcription);
+        crate::desktop::onboarding::SetupStatus {
+            transcription_model: status.transcription_model || self.remote_enabled(),
+            ..status
+        }
+        .ready()
             || crate::desktop::onboarding::completion_recorded()
     }
 
@@ -402,7 +407,9 @@ impl WindowsDesktopHost {
             | DesktopAction::RestartIntoUpdate
             | DesktopAction::ConfirmUpdateSwitch
             | DesktopAction::WindowFocused => {
-                if let Err(error) = self.updater.act(&action) {
+                if let Err(error) = self.updater.act(&action)
+                    && !action.is_meeting_hold(&error)
+                {
                     self.error = Some(tr_fill("Could not restart Hex: {}", &format!("{error:#}")));
                 }
             }
@@ -440,19 +447,18 @@ impl WindowsDesktopHost {
         self.automatic_preparation = Some(AutomaticSwitch::Swap);
     }
 
-    /// Shows a failed switch in Settings, and beside the HUD when Labs ›
-    /// Failure notices is on.
+    /// Shows a failed switch in Settings, and beside the HUD.
     fn report_switch_error(&self, error: &crate::transcription::other_model::SwitchError) {
         self.preparation.set_error(Some(error.message()));
-        if self.settings.labs.failure_notices
-            && let Some((template, detail)) = error.notice()
-        {
+        if let Some((template, detail)) = error.notice() {
             self.indicator.send(crate::rune_hud::HudEvent::Failed {
                 message: Some(tr_fill(template, detail)),
             });
         }
     }
 
+    /// A model chosen by its memorable name in the tray or by a hex command
+    /// only updates the local selection; remote routing stays as chosen.
     fn choose_model(&mut self, model: TranscriptionModelId, language: String) {
         self.manual_choice();
         self.checking = false;
@@ -460,8 +466,15 @@ impl WindowsDesktopHost {
         self.start_preparation(selection, false);
     }
 
+    /// Whether this settings snapshot sends hotkey dictations to a remote backend.
+    fn remote_enabled(&self) -> bool {
+        crate::app_settings::remote_transcription_enabled(&self.settings)
+    }
+
     /// Starts a preparation that isn't a swap, dropping any swap it
-    /// supersedes so that swap's way back can never commit.
+    /// supersedes so that swap's way back can never commit. Explicit local
+    /// choices run even while remote dictation is on; automatic switches
+    /// check `remote_enabled` at their call sites.
     fn start_preparation(
         &mut self,
         selection: crate::transcription::models::TranscriptionSelection,
@@ -537,8 +550,16 @@ impl WindowsDesktopHost {
                 self.app_switcher.cancel_applying();
             }
             self.checking = false;
-            self.start_preparation(selection, true);
-            self.automatic_preparation = Some(AutomaticSwitch::Keyboard);
+            if self.remote_enabled() {
+                // Remote dictation handles dictation: settle the layout switch
+                // without loading one or replacing the saved pair, so no
+                // automatic preparation stays pending.
+                self.keyboard_switcher.cancel_applying();
+                self.pending_swap = None;
+            } else {
+                self.start_preparation(selection, true);
+                self.automatic_preparation = Some(AutomaticSwitch::Keyboard);
+            }
         } else {
             // The current model stays, but an older manual preparation must
             // not replace it.
@@ -598,8 +619,14 @@ impl WindowsDesktopHost {
             self.keyboard_switcher.cancel_applying();
         }
         self.checking = false;
-        self.start_preparation(selection, true);
-        self.automatic_preparation = Some(AutomaticSwitch::App);
+        if self.remote_enabled() {
+            // Remote dictation handles dictation: settle the app switch
+            // without loading one or replacing the saved pair.
+            self.app_switcher.cancel_applying();
+        } else {
+            self.start_preparation(selection, true);
+            self.automatic_preparation = Some(AutomaticSwitch::App);
+        }
     }
 
     fn model_ready(&self) -> bool {
@@ -634,7 +661,8 @@ impl WindowsDesktopHost {
             return;
         }
         let selection = self.runtime_selection();
-        if !self.model_ready() {
+        // Remote dictation needs no local model: Hex asks it for the text.
+        if !self.remote_enabled() && !self.model_ready() {
             // Only a preparation for the selected model (its check, or a
             // download of it) is worth waiting for. Anything else keeps the
             // old answer and is left running.
@@ -795,12 +823,27 @@ impl WindowsDesktopHost {
         }
         let model_changed = previous.transcription.model != current.transcription.model
             || previous.transcription.language != current.transcription.language;
+        let was_remote = crate::app_settings::remote_transcription_enabled(&previous);
+        let remote_changed = was_remote != self.remote_enabled();
+        if !was_remote && self.remote_enabled() {
+            self.preparation.cancel();
+            self.checking = false;
+            self.automatic_preparation = None;
+            self.pending_swap = None;
+        }
         // A running listener applies them in place, so listening never stops
-        // for a settings change.
+        // for a settings change, except when leaving remote dictation without
+        // a ready local model: stop cleanly so refresh() checks the file or
+        // marks ModelRequired.
         if let Some(listener) = &self.listener {
-            let _ = listener.updates.send(Box::new(current.clone()));
-        } else if model_changed && self.listen_when_ready {
-            // A listener waiting for a model starts once one is chosen.
+            if remote_changed && !self.remote_enabled() && !self.model_ready() {
+                self.signal_stop(ListenerStatus::Disabling);
+            } else {
+                let _ = listener.updates.send(Box::new(current.clone()));
+            }
+        } else if (model_changed || remote_changed) && self.listen_when_ready {
+            // A listener waiting for a model starts once one is chosen or
+            // remote dictation becomes available.
             self.start();
         }
     }
@@ -855,7 +898,9 @@ impl WindowsDesktopHost {
                 true
             }
             Some(Err(error)) => {
-                self.error = Some(tr_fill("Could not restart Hex: {}", &format!("{error:#}")));
+                if !DesktopAction::RestartIntoUpdate.is_meeting_hold(&error) {
+                    self.error = Some(tr_fill("Could not restart Hex: {}", &format!("{error:#}")));
+                }
                 false
             }
             None => false,
@@ -919,9 +964,7 @@ impl WindowsDesktopHost {
                         Some(AutomaticSwitch::App) => self.app_switcher.fail(Instant::now()),
                         Some(AutomaticSwitch::Swap) | None => {}
                     }
-                    if automatic == Some(AutomaticSwitch::Swap)
-                        && self.settings.labs.failure_notices
-                    {
+                    if automatic == Some(AutomaticSwitch::Swap) {
                         self.indicator.send(crate::rune_hud::HudEvent::Failed {
                             message: Some(tr_fill("Couldn't switch the speech model: {}", &error)),
                         });
