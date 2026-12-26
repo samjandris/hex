@@ -48,16 +48,15 @@ nonisolated struct KeyboardCleanupModel: Sendable {
 
     func clean(
         _ text: String, engine: DictationEngine, style: DictationStyle, protectedTerms: [String],
-        deadline: ContinuousClock.Instant, available: () -> Int
+        available: () -> Int
     ) throws -> KeyboardCleanupRunner.Result {
         guard KeyboardCleanupBudget.allows(available: available()) else { return .fallback(.lowMemory) }
-        guard ContinuousClock.now < deadline else { return .fallback(.timeout) }
         let inference = try load()
         try Task.checkCancellation()
         guard KeyboardCleanupBudget.allows(available: available(), minimum: 24 << 20) else { return .fallback(.lowMemory) }
         let result = try inference.clean(
             text, asr: CleanupV3Asr(engine: engine), casual: style == .casual,
-            protectedTerms: protectedTerms, deadline: deadline
+            protectedTerms: protectedTerms
         )
         return .cleaned(result)
     }
@@ -80,18 +79,15 @@ nonisolated struct KeyboardCleanupModel: Sendable {
 /// Last attempt only. No transcript, recognition hints, audio or host app identity.
 nonisolated struct KeyboardCleanupReport: Codable, Equatable, Sendable {
     enum Outcome: String, Codable, Sendable {
-        case used, lowMemory, unavailable, busy, interrupted, timeout, failed, preparationFailed
+        case used, lowMemory, unavailable, busy, interrupted, failed, preparationFailed
     }
     let outcome: Outcome
-    var sample: Bool = false
-    var milliseconds: Int = 0
-    var freeMB: Int = 0
+    var engine: DictationEngine? = nil
 }
 
 nonisolated enum KeyboardCleanupBudget {
     // Leave room for CPU Core ML's first load, long attention windows and keyboard UI activity.
     static let requiredBytes = 56 * 1_048_576
-    static let deadline: Duration = .seconds(1)
 
     static func allows(available: Int, minimum: Int = requiredBytes) -> Bool {
         #if targetEnvironment(simulator)

@@ -219,10 +219,6 @@ final class KeyboardViewController: UIInputViewController {
                     KeyboardCohereNano.shared.releaseIfUnused()
                     KeyboardParakeet.shared.warmUp(memoryWarned: self.memoryWarned)
                 }
-                KeyboardCleanup.shared.checkSampleIfRequested { [weak self] in
-                    guard let self else { return false }
-                    return self.isShown && self.hasFullAccess && !self.localDictation.isActive
-                }
             }
         }
         launchWork = [lexicon, optional, autoStart]

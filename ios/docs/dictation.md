@@ -612,20 +612,24 @@ the compiled model on the CPU. It uses the actual speech engine for the ASR
 prefix, including when speech recognition fell back to Apple Speech. Live words
 and non-English cleanup are unchanged.
 
-Before loading, the keyboard checks its own memory budget. Below 56 MiB free it
-can release an idle speech model and check again. After loading it requires 24 MiB
-for prediction. It releases the tagger after each use and can prepare the speech
-model again. A missing model, memory warning, competing prediction, error or
-one-second deadline leaves the ordinary formatting in place. A memory warning
-pauses further attempts for five minutes. Two consecutive interrupted attempts
-pause cleanup for a day on the same build. Switching the experiment off and on
-resets that pause.
+With **Dictation › Speech model in keyboard** and **Labs › 14-language speech
+model** on, the keyboard uses Cohere Nano when ready. It reads a recording one
+35-second window at a time, splitting at quiet points like the app. The recording
+can span any number of windows. It joins the results before English cleanup.
+The separate Parakeet 90-second limit applies only to Parakeet. A missing speech
+model, unsupported language, memory pressure or a recognition error can still
+send the whole recording to another engine.
 
-In Labs, **Test in keyboard with sample text** opens an empty test field. Select
-**Hex Lab Keyboard** with Full Access to run a built-in sentence without speaking
-or inserting text. The request expires after 90 seconds. The status shows the
-last cleanup outcome, elapsed time on success and available memory. This
-diagnostic stores no dictation text or audio.
+The keyboard checks its memory budget before loading cleanup. Below 56 MiB
+free it can release an idle speech model and check again. If there is still
+too little memory or the model fails, the keyboard uses basic formatting.
+After a memory warning it pauses cleanup for five minutes. Two interrupted
+attempts pause it for a day on the same build. Switching the experiment off
+and on resets that pause.
+
+The status under **Full cleanup in keyboard** shows the speech engine and
+cleanup outcome for the last eligible English dictation. It stores no text
+or audio.
 
 ## Custom vocabulary (Settings › Dictation › Custom vocabulary)
 
