@@ -20,7 +20,7 @@ or after Parakeet couldn't load, goes to Apple's `SFSpeechRecognizer` on device
 only (`OnDeviceSpeechTranscriber`, chosen by `SpeechEngineChoice`). Hex removes
 each capture's file after inference, cancellation, or failure. During a warm session the keyboard
 extension sends commands and inserts completed text over the shared App Group
-(`group.anomaly.hex.mobile`). Otherwise it dictates by itself (in-keyboard
+(`group.com.samjandris.hex.mobile`). Otherwise it dictates by itself (in-keyboard
 dictation, iOS 26+): iOS refuses to record from a keyboard extension
 directly, so it captures through `getUserMedia` in a hidden `WKWebView`
 under Hex's microphone permission, writes a temporary WAV, and transcribes
@@ -921,7 +921,7 @@ transcript goes in as spoken and the keyboard says so for 8 s:
 "Couldn't translate, pasted as spoken" over the fix ("Download Chinese in
 Settings"), with **Open Hex**, the only part that opens anything, and ✕, which
 puts it away, in both keyboards; Open Hex opens Settings ›
-Dictation (`hex-dictation://keyboard/translation`). Settings keeps the
+Dictation (`hex-sam-dictation://keyboard/translation`). Settings keeps the
 last failure (`experiments.translateDictation.lastFailure`, with Apple's
 error code, never the text) beside the download until a dictation
 translates. With Hinglish on, Hindi going into another language is

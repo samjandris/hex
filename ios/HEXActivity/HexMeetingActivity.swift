@@ -23,7 +23,7 @@ nonisolated struct HexMeetingActivityAttributes: ActivityAttributes {
     }
 
     /// Opens the meeting in Hex.
-    static let url = URL(string: "hex-dictation://meeting")!
+    static let url = URL(string: "hex-sam-dictation://meeting")!
 }
 
 nonisolated enum HexMeetingCommand: Sendable {
