@@ -25,14 +25,20 @@ final class KeyboardParakeet {
         let language: String
 
         var directory: URL { multilingual ? SpeechModelStore.availableParakeetUltra : SpeechModelStore.parakeetV2 }
-        var engineName: String { multilingual ? "Parakeet Ultra (keyboard)" : "Parakeet V2 (keyboard)" }
         var label: String { multilingual ? "parakeet-ultra" : "parakeet-v2" }
     }
 
-    struct Transcript {
+    nonisolated struct Transcript: Sendable {
         let text: String
         let language: SpeechLanguage
-        let engine: String
+        let engine: DictationEngine
+
+        var engineName: String {
+            if engine == .appleSpeech && language.module == .dictation {
+                return "Apple Speech (keyboard, DictationTranscriber)"
+            }
+            return "\(engine.displayName) (keyboard)"
+        }
     }
 
     private struct Loaded {
@@ -60,6 +66,7 @@ final class KeyboardParakeet {
 
     /// A load is under way (the first one compiles the model, and its footprint rises).
     var isLoading: Bool { loadTask != nil }
+    var isBusy: Bool { isLoading || isTranscribing || dictationWaiting || previewInFlight != nil }
 
     /// A load past this is logged; it goes on, and Hex's row stops saying it's getting ready.
     static let loadPatience: TimeInterval = 180
@@ -84,6 +91,7 @@ final class KeyboardParakeet {
     /// Hex's download, then loads the model it would use, off the main thread, when it fits.
     /// `memoryWarned`: iOS warned the keyboard's view controller about memory since it opened.
     func warmUp(memoryWarned: Bool = false) {
+        guard !KeyboardCleanup.shared.isRunning else { return }
         let measured = Self.memory()
         if measured.available > 0 {
             KeyboardParakeetSettings().recordKeyboardLimit(measured.footprint + measured.available)
@@ -267,6 +275,7 @@ final class KeyboardParakeet {
         guard let loaded, loaded.multilingual == choice.multilingual else {
             return fallback(loadTask != nil ? "\(choice.label) still loading" : "\(choice.label) not loaded")
         }
+        guard !KeyboardCleanup.shared.isRunning else { return fallback("cleanup running") }
         guard !isTranscribing else { return fallback("another transcription running") }
         // Recordings past the keyboard's 90 s Parakeet cap hand over to Apple's speech recognition.
         guard audioSeconds <= KeyboardParakeetBudget.longestAudio else {
@@ -311,7 +320,7 @@ final class KeyboardParakeet {
             return Transcript(
                 text: text,
                 language: SpeechLanguage(locale: Locale(identifier: choice.language), module: .speech),
-                engine: choice.engineName
+                engine: choice.multilingual ? .parakeetUltra : .parakeetV2
             )
         } catch {
             _ = sampler.stop()
@@ -334,7 +343,7 @@ final class KeyboardParakeet {
     /// again. The dictation's own read (`transcribe`) waits for one still running.
     func preview(_ samples: [Float], reuse: BatchWindowReuseContext) async -> String? {
         guard let choice = Self.choice(), let loaded, loaded.multilingual == choice.multilingual,
-              !isTranscribing, !dictationWaiting else { return nil }
+              !isTranscribing, !dictationWaiting, !KeyboardCleanup.shared.isRunning else { return nil }
         let seconds = Double(samples.count) / ParakeetLiveWords.sampleRate
         let memory = Self.memory()
         guard KeyboardParakeetBudget.allowsTranscription(
@@ -399,14 +408,21 @@ final class KeyboardParakeet {
         }
     }
 
-    private func release(reason: String) {
-        guard let current = loaded else { return }
+    func releaseForCleanup() -> Task<Void, Never>? {
+        guard !isBusy else { return nil }
+        return release(reason: "making room for cleanup")
+    }
+
+    @discardableResult
+    private func release(reason: String) -> Task<Void, Never>? {
+        guard let current = loaded else { return nil }
         loaded = nil
-        Task { await current.manager.cleanup() }
+        let cleanup = Task { await current.manager.cleanup() }
         if KeyboardParakeetSettings().isEnabled {
             KeyboardParakeetSettings().setKeyboardState(nil)
         }
         KeyboardProbeLog.shared.write("parakeet: released (\(reason)) \(Self.memory())")
+        return cleanup
     }
 
     private func note(_ message: String) {
@@ -593,15 +609,16 @@ nonisolated final class FootprintPeak: @unchecked Sendable {
 /// recognition exactly as before (`KeyboardSpeech`). Returns the engine's name with the text.
 @available(iOS 26.0, *)
 enum KeyboardTranscription {
-    static func transcribe(_ url: URL, hints: [String], audioSeconds: Double) async throws -> (String, SpeechLanguage, String) {
+    static func transcribe(_ url: URL, hints: [String], audioSeconds: Double) async throws -> KeyboardParakeet.Transcript {
         if CohereNanoSettings().isEnabled,
            let cohere = await KeyboardCohereNano.shared.transcribe(url, audioSeconds: audioSeconds) {
             noteLanguage(cohere.language)
-            return (cohere.text, cohere.language, cohere.engine)
+            return cohere
         }
+        try Task.checkCancellation()
         if let parakeet = await KeyboardParakeet.shared.transcribe(url, audioSeconds: audioSeconds) {
             noteLanguage(parakeet.language)
-            return (parakeet.text, parakeet.language, parakeet.engine)
+            return parakeet
         }
         let started = Date()
         let (text, language) = try await KeyboardSpeech.transcribe(url, hints: hints)
@@ -611,9 +628,8 @@ enum KeyboardTranscription {
                 Date().timeIntervalSince(started), audioSeconds, KeyboardParakeet.memory().description
             ))
         }
-        let engine = language.module == .dictation ? "Apple Speech (keyboard, DictationTranscriber)" : "Apple Speech (keyboard)"
         noteLanguage(language)
-        return (text, language, engine)
+        return .init(text: text, language: language, engine: .appleSpeech)
     }
 
     /// For Settings' Translate what I say, which checks the pair the keyboard translates.

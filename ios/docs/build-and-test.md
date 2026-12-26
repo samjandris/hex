@@ -16,8 +16,14 @@ The emoji index files are generated and committed: after changing
 
 The cleanup tagger's schema-3 Core ML package (`CleanupTaggerV3.mlpackage`, ~28.5 MB)
 is downloaded on demand by the host app (`CleanupV3ModelStore`, release
-`model-cleanup-tagger-3`) into `Application Support/models/cleanup-v3/`; neither
-`HEX.app` nor `HEXKeyboard.appex` bundles its weights.
+`model-cleanup-tagger-3`) into `Application Support/models/cleanup-v3/`. Neither
+target bundles its weights. **Clean up what I say** publishes a
+compiled copy and compact encoder tables in the App Group. `KeyboardCleanupTests`
+covers table parity, snapshot validation, memory guards and fallback.
+`StreamingAudioResamplerTests` checks that keyboard Cohere visits every
+frame in order across the 35-second and 90-second boundaries. On a phone,
+use [the cleanup status](dictation.md#full-cleanup-in-keyboard) to check which
+models ran after dictating in another app.
 
 Labs › Smart context autocorrect's typing model (`HexTypingLM.mlpackage`) is downloaded
 on demand by the host app too (`TypingLMModelStore`, release `ios-typing-lm-v1`), compiled
