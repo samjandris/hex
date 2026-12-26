@@ -26,7 +26,6 @@ final class KeyboardCohereNano {
 
     nonisolated static let loadGuardModel = "keyboardCohereNano"
     static let engineName = "Cohere Nano (keyboard)"
-    static let longestAudio: Double = 35.0
     static let loadPatience: TimeInterval = 180
     static let neuralEngineEvidence = KeyboardParakeet.neuralEngineEvidence
     static let reloadAfterWarning: TimeInterval = 300
@@ -42,6 +41,7 @@ final class KeyboardCohereNano {
     private var lastNote = ""
 
     var isLoading: Bool { loadTask != nil }
+    var isBusy: Bool { isLoading || isTranscribing }
 
     nonisolated static func loadGuard(
         defaults: UserDefaults = KeyboardBridge.sharedDefaults ?? .standard
@@ -68,6 +68,7 @@ final class KeyboardCohereNano {
     }
 
     func warmUp(memoryWarned: Bool = false) {
+        guard !KeyboardCleanup.shared.isRunning else { return }
         let measured = KeyboardParakeet.memory()
         if measured.available > 0 {
             KeyboardParakeetSettings().recordKeyboardLimit(measured.footprint + measured.available)
@@ -206,7 +207,16 @@ final class KeyboardCohereNano {
     }
 
     func transcribe(_ url: URL, audioSeconds: Double) async -> KeyboardParakeet.Transcript? {
-        guard let choice = Self.choice() else { return nil }
+        guard let requested = Self.choice() else { return nil }
+        // A short dictation can finish before the first load. Join it or start it now.
+        if loaded?.directory != requested.installed.directory {
+            if loadTask == nil {
+                KeyboardParakeet.shared.releaseForOtherModel()
+                warmUp()
+            }
+            await loadTask?.value
+        }
+        guard !Task.isCancelled, let choice = Self.choice() else { return nil }
         let before = KeyboardParakeet.memory()
         func fallback(_ reason: String) -> KeyboardParakeet.Transcript? {
             KeyboardProbeLog.shared.write(
@@ -215,18 +225,13 @@ final class KeyboardCohereNano {
             return nil
         }
         guard let loaded, loaded.directory == choice.installed.directory else {
-            return fallback(loadTask != nil ? "still loading" : "not loaded")
+            return fallback("not loaded")
         }
+        guard !KeyboardCleanup.shared.isRunning else { return fallback("cleanup running") }
         guard !isTranscribing else { return fallback("another transcription running") }
-        guard audioSeconds <= Self.longestAudio else {
-            return fallback("longer than \(Int(Self.longestAudio)) s")
-        }
-        guard KeyboardParakeetBudget.allowsTranscription(
-            footprint: before.footprint,
-            available: before.available,
-            audioSeconds: audioSeconds
-        ) else {
-            return fallback("short of memory for \(String(format: "%.0f", audioSeconds)) s of audio")
+        // The keyboard only needs room for one encoder window, however long the file is.
+        guard KeyboardParakeetBudget.allowsCohereWindow(footprint: before.footprint, available: before.available) else {
+            return fallback("short of memory for a speech window")
         }
 
         isTranscribing = true
@@ -244,7 +249,9 @@ final class KeyboardCohereNano {
             let runtime = loaded.runtime
             let tokenID = choice.tokenID
             let text = try await Task.detached(priority: .userInitiated) {
-                try runtime.transcribe(audioURL: url, languageTokenID: tokenID)
+                try CohereNanoFrontend.transcribeKeyboardRecording(url) { samples in
+                    try runtime.transcribe(samples: samples, languageTokenID: tokenID)
+                }
             }.value
             let seconds = Date().timeIntervalSince(started)
             let peak = sampler.stop()
@@ -268,7 +275,7 @@ final class KeyboardCohereNano {
             return KeyboardParakeet.Transcript(
                 text: trimmed,
                 language: SpeechLanguage(locale: Locale(identifier: choice.language), module: .speech),
-                engine: Self.engineName
+                engine: .cohereNano
             )
         } catch {
             _ = sampler.stop()
@@ -308,6 +315,12 @@ final class KeyboardCohereNano {
         } else {
             release(reason: "disabled or unavailable")
         }
+    }
+
+    func releaseForCleanup() -> Bool {
+        guard !isBusy, loaded != nil else { return false }
+        release(reason: "making room for cleanup")
+        return true
     }
 
     private func release(reason: String) {

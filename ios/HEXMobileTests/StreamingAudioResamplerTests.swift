@@ -193,6 +193,33 @@ final class StreamingAudioResamplerTests: XCTestCase {
         XCTAssertEqual(tailAmp, 0.6, accuracy: 0.02, "Final 250 ms of 60 s recording must flush intact")
     }
 
+    func testKeyboardCohereKeepsEveryFrameAcrossThe35And90SecondBoundaries() throws {
+        let mb = KeyboardParakeetBudget.megabyte
+        XCTAssertTrue(KeyboardParakeetBudget.allowsCohereWindow(footprint: 100 * mb, available: 40 * mb))
+        XCTAssertFalse(KeyboardParakeetBudget.allowsCohereWindow(footprint: 140 * mb, available: 8 * mb))
+
+        for frames in [35 * 16_000, 35 * 16_000 + 1, 102 * 16_000 + 37] {
+            let url = tempDirectory.appendingPathComponent("recording-\(frames).wav")
+            let file = try KeyboardPCMFile(url: url, inputSampleRate: 16_000)
+            file.append(Self.makePCM16Data(sampleRate: 16_000, startFrame: 0, count: frames, frequency: 317, amplitude: 0.5))
+            XCTAssertEqual(Int(file.close()), frames)
+            let source = try CohereNanoFrontend.loadAudio16kMono(from: url)
+            let expected = CohereNanoFrontend.splitChunks(source)
+            var index = 0
+            var seen = 0
+            let result = try CohereNanoFrontend.transcribeKeyboardRecording(url) { window in
+                XCTAssertLessThanOrEqual(window.count, 35 * 16_000)
+                XCTAssertTrue(expected.indices.contains(index) && window.elementsEqual(expected[index]))
+                seen += window.count
+                index += 1
+                return "part\(index)"
+            }
+            XCTAssertEqual(seen, frames)
+            XCTAssertEqual(index, expected.count)
+            XCTAssertEqual(result, (1...expected.count).map { "part\($0)" }.joined(separator: " "))
+        }
+    }
+
     // MARK: - 16 kHz Fast-Path Bypass & Legacy Non-16 kHz Fallback
 
     func testFastPathBypassesDuplicateFullFileAllocationOn16kHzWAVAndFallsBackOn48kHz() throws {

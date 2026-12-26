@@ -6,8 +6,7 @@ import Network
 /// Pinned schema-3 model artifact, atomic folder installer, and content-hashed `.mlmodelc` cache
 /// (`src/dictation/cleanup/model.rs`, `src/dictation/cleanup/v2/mod.rs`, `v2/runtime.rs`).
 ///
-/// Installed strictly in the host app's `Application Support/models/cleanup-v3/` so `HEXKeyboard.appex`
-/// never bundles or memory-maps the ~28.5 MB Core ML package.
+/// The source package stays in the host app. The keyboard can opt into a compiled snapshot.
 nonisolated enum CleanupV3ModelStore {
     struct Artifact: Equatable, Sendable {
         let tag: String
@@ -36,7 +35,7 @@ nonisolated enum CleanupV3ModelStore {
         tag: "model-cleanup-tagger-3",
         asset: "HexCleanupTagger-3-macos.zip",
         bytes: 30_444_561,
-        sha256: "7fe0c6d2d0330ad0ed7ceaf82c518cef4c04b12b28dfd12490a7dca9cdc1f603",
+        sha256: KeyboardCleanupModel.archiveSHA256,
         root: "cleanup-v3",
         name: "HexCleanupTagger-3-macos"
     )
