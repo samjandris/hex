@@ -2,7 +2,7 @@ import Foundation
 
 /// The speech engine Hex dictates with. Display copy lives in `displayName`; every decision
 /// switches on the enum instead of comparing display strings.
-nonisolated enum DictationEngine: Equatable, Sendable {
+nonisolated enum DictationEngine: Equatable, Sendable, Codable {
     /// Launch hasn't resolved the engine yet.
     case undecided
     /// iOS 26+ `SpeechAnalyzer` (`SpeechTranscriber` or `DictationTranscriber`).

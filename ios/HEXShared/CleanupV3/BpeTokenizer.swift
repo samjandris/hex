@@ -41,7 +41,7 @@ nonisolated final class BpeTokenizer: Sendable {
         let model: ModelComponent
     }
 
-    private struct AddedToken: Decodable {
+    private struct AddedToken: Codable {
         let id: UInt32
         let content: String
     }
@@ -108,7 +108,6 @@ nonisolated final class BpeTokenizer: Sendable {
         return chars
     }()
 
-    private let vocab: [String: UInt32]
     private let merges: [UInt64: MergeResult]
     private let byteTokenIDs: [UInt32?]
     private let addedTokens: [(content: String, id: UInt32)]
@@ -116,14 +115,12 @@ nonisolated final class BpeTokenizer: Sendable {
     let sepID: UInt32
 
     private init(
-        vocab: [String: UInt32],
         merges: [UInt64: MergeResult],
         byteTokenIDs: [UInt32?],
         addedTokens: [(content: String, id: UInt32)],
         clsID: UInt32,
         sepID: UInt32
     ) {
-        self.vocab = vocab
         self.merges = merges
         self.byteTokenIDs = byteTokenIDs
         self.addedTokens = addedTokens
@@ -206,17 +203,12 @@ nonisolated final class BpeTokenizer: Sendable {
             .sorted { $0.content.utf8.count > $1.content.utf8.count }
 
         return BpeTokenizer(
-            vocab: vocab,
             merges: merges,
             byteTokenIDs: byteTokenIDs,
             addedTokens: addedTokens,
             clsID: clsID,
             sepID: sepID
         )
-    }
-
-    func tokenID(for token: String) -> UInt32? {
-        vocab[token]
     }
 
     func prefixID(_ token: String) throws -> Int32 {
@@ -358,5 +350,61 @@ nonisolated final class BpeTokenizer: Sendable {
     @inline(__always)
     private static func pairKey(_ left: UInt32, _ right: UInt32) -> UInt64 {
         (UInt64(left) << 32) | UInt64(right)
+    }
+}
+
+// The app has already resolved every vocabulary string to its token ID. Share just the
+// encoder tables, so a keyboard never decodes the 50,000 strings and merge pairs in JSON.
+extension BpeTokenizer {
+    private struct Tables: Codable {
+        let bytes: [UInt32?]
+        let added: [AddedToken]
+        let cls: UInt32
+        let sep: UInt32
+        /// Fixed-width little-endian records: pair of IDs, rank, merged ID.
+        let pairs: Data
+    }
+
+    func encoderTables() throws -> Data {
+        var pairs = Data(capacity: merges.count * 16)
+        for (key, value) in merges.sorted(by: { $0.key < $1.key }) {
+            withUnsafeBytes(of: key.littleEndian) { pairs.append(contentsOf: $0) }
+            withUnsafeBytes(of: value.rank.littleEndian) { pairs.append(contentsOf: $0) }
+            withUnsafeBytes(of: value.merged.littleEndian) { pairs.append(contentsOf: $0) }
+        }
+        let tables = Tables(
+            bytes: byteTokenIDs,
+            added: addedTokens.map { AddedToken(id: $0.id, content: $0.content) },
+            cls: clsID, sep: sepID, pairs: pairs
+        )
+        return try PropertyListEncoder().encode(tables)
+    }
+
+    static func fromEncoderTables(_ data: Data) throws -> BpeTokenizer {
+        let invalid = TokenizerError.unreadable("invalid encoder tables")
+        guard data.count <= 2 << 20 else { throw invalid }
+        let tables = try PropertyListDecoder().decode(Tables.self, from: data)
+        guard tables.bytes.count == 256,
+              tables.bytes.prefix(128).allSatisfy({ $0 != nil }),
+              tables.bytes.compactMap({ $0 }).allSatisfy({ $0 <= Int32.max }),
+              tables.added.allSatisfy({ !$0.content.isEmpty && $0.id <= Int32.max }),
+              tables.cls <= Int32.max, tables.sep <= Int32.max,
+              tables.pairs.count.isMultiple(of: 16) else { throw invalid }
+
+        var merges = [UInt64: MergeResult](minimumCapacity: tables.pairs.count / 16)
+        try tables.pairs.withUnsafeBytes { buffer in
+            for offset in stride(from: 0, to: buffer.count, by: 16) {
+                let key = UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                let rank = UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
+                let merged = UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: offset + 12, as: UInt32.self))
+                guard merged <= Int32.max, merges[key] == nil else { throw invalid }
+                merges[key] = MergeResult(rank: rank, merged: merged)
+            }
+        }
+        return BpeTokenizer(
+            merges: merges, byteTokenIDs: tables.bytes,
+            addedTokens: tables.added.map { (content: $0.content, id: $0.id) },
+            clsID: tables.cls, sepID: tables.sep
+        )
     }
 }
