@@ -190,6 +190,18 @@ final class KeyboardViewController: UIInputViewController {
     /// draw or ends while it starts.
     private func scheduleLaunchWork() {
         launchWork.forEach { $0.cancel() }
+        // Start the selected speech model on the next turn after viewDidAppear.
+        // Loading runs off the main thread, reuses an existing load and never opens the mic.
+        let speech = DispatchWorkItem { [weak self] in
+            guard let self, self.isShown, self.hasFullAccess else { return }
+            if KeyboardCohereNano.wantsTakeover() {
+                KeyboardParakeet.shared.releaseForOtherModel()
+                KeyboardCohereNano.shared.warmUp(memoryWarned: self.memoryWarned)
+            } else {
+                KeyboardCohereNano.shared.releaseIfUnused()
+                KeyboardParakeet.shared.warmUp(memoryWarned: self.memoryWarned)
+            }
+        }
         let lexicon = DispatchWorkItem { [weak self] in
             guard let self, self.isShown else { return }
             self.warmFullKeyboardLexiconIfNeeded()
@@ -209,19 +221,9 @@ final class KeyboardViewController: UIInputViewController {
         // keyboard does, and iOS gives up on a keyboard slow to draw.
         let autoStart = DispatchWorkItem { [weak self] in
             self?.autoStartDictationIfPending()
-            // Settings › Dictation › Speech model in keyboard: last, and it loads off the main thread.
-            // After a memory warning it loads nothing, and says so.
-            if let self, self.isShown, self.hasFullAccess {
-                if KeyboardCohereNano.wantsTakeover() {
-                    KeyboardParakeet.shared.releaseForOtherModel()
-                    KeyboardCohereNano.shared.warmUp(memoryWarned: self.memoryWarned)
-                } else {
-                    KeyboardCohereNano.shared.releaseIfUnused()
-                    KeyboardParakeet.shared.warmUp(memoryWarned: self.memoryWarned)
-                }
-            }
         }
-        launchWork = [lexicon, optional, autoStart]
+        launchWork = [speech, lexicon, optional, autoStart]
+        DispatchQueue.main.async(execute: speech)
         DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.afterFirstFrame, execute: lexicon)
         DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.optionalWorkDelay, execute: optional)
         DispatchQueue.main.asyncAfter(deadline: .now() + KeyboardLaunchWork.autoStartDelay, execute: autoStart)
