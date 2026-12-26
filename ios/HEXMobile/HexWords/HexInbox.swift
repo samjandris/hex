@@ -59,10 +59,10 @@ enum HexInbox {
         }
     }
 
-    private static let log = Logger(subsystem: "anomaly.hex.mobile", category: "inbox")
+    private static let log = Logger(subsystem: "com.samjandris.hex.mobile", category: "inbox")
     private nonisolated static let folderName = "HexInbox"
     private nonisolated static let coordinationQueue = DispatchQueue(
-        label: "anomaly.hex.mobile.inbox",
+        label: "com.samjandris.hex.mobile.inbox",
         qos: .userInitiated,
         attributes: .concurrent
     )
