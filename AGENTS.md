@@ -1,6 +1,10 @@
 <!-- tallow -->
 # Hex Agent Guide
 
+For this fork's iOS work, read [the Hex Lab rebase guide](ios/FORK.md).
+Keep each change on its topic branch. On every sync, check upstream behavior
+first and drop or rewrite patches that no longer fit.
+
 ## Workflow
 
 - `dev` is canonical and ships the Rune desktop UI on macOS, Windows, and Linux (there is no `main`).
