@@ -8,7 +8,7 @@ old `ios-*` PR branches are history. Never replay them on top of these.
 | Topic | Base | What to keep and when to drop it |
 | --- | --- | --- |
 | `feature/ios-identity` | `upstream/dev` | Keep the signing team, bundle IDs, App Group, URL scheme, disabled upstream feedback and blue iOS icon separate from the store install. Check new targets and entitlements. Reuse any upstream identity configuration that covers these needs. |
-| `feature/keyboard-dictation` | `upstream/dev` | Prepare Cohere when the keyboard appears. Wait for that load on immediate stop and keep long recordings on Cohere. Run full English cleanup on demand inside the keyboard using the app's cleanup switch, even with warm mic off. Respect memory and language guards. Review speech and cleanup independently and drop each part upstream covers. |
+| `feature/keyboard-dictation` | `upstream/dev` | Leave when Cohere starts loading to upstream. If a recording stops while it is still loading, wait for it. Keep long recordings on Cohere. Run full English cleanup on demand inside the keyboard using the app's cleanup switch, even with warm mic off. Respect memory and language guards. Review speech and cleanup independently and drop each part upstream covers. |
 | `feature/ios-home` | `feature/keyboard-dictation` | Keep Home read-only except for Dictate and Advanced. Show the speech engine, cleanup and last keyboard result in one card. Use upstream settings behind Advanced. Retire the card if upstream covers this. Leave the keyboard UI alone. |
 
 ## Each sync
@@ -33,7 +33,9 @@ old `ios-*` PR branches are history. Never replay them on top of these.
 5. Update only the fork's topic refs, using explicit leases for rebased refs.
    Integrate through a PR to the fork's `dev`. Preserve its prior history and
    verify that the merged tree matches the tested integration. Build a signed
-   standalone release with the next build number. Keep personal settings,
+   standalone release with the next build number. After installing, open the
+   keyboard once and leave it up for about 30 seconds. iOS prepares Cohere on
+   its first load after an install (about 18 s). Later loads take about 0.2 s. Keep personal settings,
    vocabulary, recordings, logs and signing material out of Git.
 
 ## Settings changes in every rebase reply

@@ -457,9 +457,6 @@ on an iPhone are unmeasured.
 
 ## Speech model in keyboard (Settings › Dictation › Speech model in keyboard, iOS 26+)
 
-With Full Access, the keyboard starts preparing the selected speech model on
-the next main queue turn after it appears. This reuses an existing model or
-load in the keyboard process and leaves the microphone and Auto-start alone.
 When the 14-language model is eligible, stopping an early recording waits
 for Cohere Nano. The keyboard reads one 35-second window at a time, splitting
 at quiet points and joining the results. Parakeet’s 90-second limit applies
