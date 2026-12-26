@@ -457,6 +457,15 @@ on an iPhone are unmeasured.
 
 ## Speech model in keyboard (Settings › Dictation › Speech model in keyboard, iOS 26+)
 
+With Full Access, the keyboard starts preparing the selected speech model on
+the next main queue turn after it appears. This reuses an existing model or
+load in the keyboard process and leaves the microphone and Auto-start alone.
+When the 14-language model is eligible, stopping an early recording waits
+for Cohere Nano. The keyboard reads one 35-second window at a time, splitting
+at quiet points and joining the results. Parakeet’s 90-second limit applies
+only to Parakeet. A missing model, unsupported language, low memory or a
+recognition error can still send the recording to another engine.
+
 On unless the person turns it off, and disabled (shown off) on iPhones under
 6 GB (`KeyboardParakeetSettings`, in the App Group; a value stored by hand wins, so a
 switch turned off stays off). Off, nothing of it loads and the keyboard dictates exactly
@@ -599,11 +608,10 @@ it. On Wi-Fi or after the opt-in, the row says **Getting the cleanup model ready
 
 ### Full cleanup in keyboard
 
-**Settings › Labs › Full cleanup in keyboard** is off by default. Enable it and
-**Dictation › Clean up what I say** to run the same English tagger after a local
-dictation, including recovered recordings. Choose a style other than Verbatim.
-Leave **Keep mic warm** off to use this path. A warm session still uses the app,
-and Apple Intelligence refinement remains an app feature.
+**Clean up what I say** controls the app and keyboard together. The keyboard
+runs the same English tagger after a local dictation, including recovered
+recordings. Verbatim skips cleanup. Leave **Keep mic warm** off to use this
+path. Warm sessions and Apple Intelligence refinement run in the app.
 
 The app checks the release, compiles the model, resolves the tokenizer’s merge
 pairs and publishes a complete snapshot in the App Group. The keyboard checks
@@ -612,25 +620,16 @@ the compiled model on the CPU. It uses the actual speech engine for the ASR
 prefix, including when speech recognition fell back to Apple Speech. Live words
 and non-English cleanup are unchanged.
 
-With **Dictation › Speech model in keyboard** and **Labs › 14-language speech
-model** on, the keyboard waits for Cohere Nano to finish its first load when
-you stop dictating. It reads a recording one
-35-second window at a time, splitting at quiet points like the app. The recording
-can span any number of windows. It joins the results before English cleanup.
-The separate Parakeet 90-second limit applies only to Parakeet. A missing speech
-model, unsupported language, memory pressure or a recognition error can still
-send the whole recording to another engine.
-
 The keyboard checks its memory budget before loading cleanup. Below 56 MiB
 free it can release an idle speech model and check again. If there is still
 too little memory or the model fails, the keyboard uses basic formatting.
 After a memory warning it pauses cleanup for five minutes. Two interrupted
-attempts pause it for a day on the same build. Switching the experiment off
-and on resets that pause.
+attempts pause it for a day on the same build. Turning **Clean up what I say**
+off and on resets that pause.
 
-The status under **Full cleanup in keyboard** shows the speech engine and
-cleanup outcome for the last eligible English dictation. It stores no text
-or audio.
+The keyboard saves the speech engine and cleanup outcome of the last local
+dictation, including standard formatting or skipped cleanup. No audio or
+text goes into this status.
 
 ## Custom vocabulary (Settings › Dictation › Custom vocabulary)
 

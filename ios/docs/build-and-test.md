@@ -17,7 +17,7 @@ The emoji index files are generated and committed: after changing
 The cleanup tagger's schema-3 Core ML package (`CleanupTaggerV3.mlpackage`, ~28.5 MB)
 is downloaded on demand by the host app (`CleanupV3ModelStore`, release
 `model-cleanup-tagger-3`) into `Application Support/models/cleanup-v3/`. Neither
-target bundles its weights. **Labs › Full cleanup in keyboard** publishes a
+target bundles its weights. **Clean up what I say** publishes a
 compiled copy and compact encoder tables in the App Group. `KeyboardCleanupTests`
 covers table parity, snapshot validation, memory guards and fallback.
 `StreamingAudioResamplerTests` checks that keyboard Cohere visits every

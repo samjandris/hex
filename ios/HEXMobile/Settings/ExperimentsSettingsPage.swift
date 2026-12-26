@@ -54,17 +54,12 @@ struct ExperimentsSettingsPage: View {
         return ClipboardHistorySettings().isEnabled
     }
 
-    private var keyboardCleanupOn: Bool {
-        _ = revision
-        return CleanupTaggerSettings().inKeyboard
-    }
-
+    /// Smart context autocorrect as the keyboard runs it: its switch, on an iPhone that runs it.
     private var cohereNanoOn: Bool {
         _ = revision
         return CohereNanoSettings().isEnabled
     }
 
-    /// Smart context autocorrect as the keyboard runs it: its switch, on an iPhone that runs it.
     private var smartContextOn: Bool {
         _ = revision
         return FullKeyboardSettings().smartContextAutocorrect && TypingLMHardwareGate.isEligible()
@@ -151,23 +146,6 @@ struct ExperimentsSettingsPage: View {
                     { VoiceIsolationSettings().isEnabled = $0 }
                 )
             )
-
-            SettingsDivider()
-
-            SettingsToggleRow(
-                title: String(localized: "Full cleanup in keyboard"),
-                detail: String(localized: "Uses the English cleanup model after you dictate, even with Keep mic warm off. If memory is low, the keyboard uses its usual formatting."),
-                isOn: toggleBinding(
-                    { CleanupTaggerSettings().inKeyboard },
-                    { enabled in
-                        CleanupTaggerSettings().inKeyboard = enabled
-                        if enabled { CleanupV3Download.shared.watch() }
-                        CleanupV3Engine.shared.syncKeyboardModel()
-                    }
-                )
-            )
-            .accessibilityIdentifier("keyboard-full-cleanup")
-            if keyboardCleanupOn { KeyboardCleanupStatus() }
 
             SettingsDivider()
 

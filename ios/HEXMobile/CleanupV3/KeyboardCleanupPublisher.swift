@@ -5,11 +5,8 @@ import Foundation
 nonisolated enum KeyboardCleanupPublisher {
     static func sync(from source: URL) {
         let settings = CleanupTaggerSettings()
-        guard let destination = KeyboardCleanupModel.current else {
-            if settings.inKeyboard { settings.keyboardReport = .init(outcome: .preparationFailed) }
-            return
-        }
-        guard settings.inKeyboard && settings.isEnabled else {
+        guard let destination = KeyboardCleanupModel.current else { return }
+        guard settings.isEnabled else {
             try? FileManager.default.removeItem(at: destination.directory)
             return
         }
@@ -23,9 +20,9 @@ nonisolated enum KeyboardCleanupPublisher {
                 tables: tokenizer.encoderTables(),
                 to: destination
             )
-            settings.keyboardReport = nil
         } catch {
-            settings.keyboardReport = .init(outcome: .preparationFailed)
+            // Keep the previous snapshot and last dictation intact. Retry on activation.
+            return
         }
     }
 

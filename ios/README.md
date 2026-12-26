@@ -1,14 +1,15 @@
 # Hex for iPhone
 
 This fork builds **Hex Lab** and **Hex Lab Keyboard** alongside the store app.
-They use a separate App Group, URL scheme, settings and model downloads. Feedback
-to the upstream workspace is disabled.
+They use a separate App Group, URL scheme, settings and model downloads.
+Feedback to the upstream workspace is disabled.
 
-For Cohere and full English cleanup in the keyboard, leave **Keep mic warm** off.
-Enable **Speech model in keyboard** and **Clean up what I say** in Dictation,
-then **14-language speech model** and **Full cleanup in keyboard** in Labs.
-Use a style other than Verbatim. The [cleanup status](docs/dictation.md#full-cleanup-in-keyboard)
-shows which engine transcribed the last English dictation.
+Home shows the keyboard's speech engine and cleanup status. **Advanced**
+keeps the original settings. For local English dictation, leave **Keep mic
+warm** off, enable **Speech model in keyboard** and **Clean up what I say**
+in Dictation, and enable **14-language speech model** in Labs. Use a style
+other than Verbatim.
+See [Maintaining Hex Lab](FORK.md) before rebasing.
 
 **Status:** Internal TestFlight app (`HEXMobile`), custom keyboard extension
 (`HEXKeyboard`), and Live Activity + Control Center widget extension

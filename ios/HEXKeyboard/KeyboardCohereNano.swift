@@ -208,8 +208,7 @@ final class KeyboardCohereNano {
 
     func transcribe(_ url: URL, audioSeconds: Double) async -> KeyboardParakeet.Transcript? {
         guard let requested = Self.choice() else { return nil }
-        // A short dictation can finish before the keyboard's delayed warm-up. Join that
-        // load or start it now so the same load cannot also crowd out English cleanup.
+        // A short dictation can finish before the first load. Join it or start it now.
         if loaded?.directory != requested.installed.directory {
             if loadTask == nil {
                 KeyboardParakeet.shared.releaseForOtherModel()

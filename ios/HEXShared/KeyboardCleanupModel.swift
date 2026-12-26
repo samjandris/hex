@@ -76,13 +76,13 @@ nonisolated struct KeyboardCleanupModel: Sendable {
     }
 }
 
-/// Last attempt only. No transcript, recognition hints, audio or host app identity.
+/// Last completed local keyboard dictation. No transcript, recognition hints, audio or host app identity.
 nonisolated struct KeyboardCleanupReport: Codable, Equatable, Sendable {
     enum Outcome: String, Codable, Sendable {
-        case used, lowMemory, unavailable, busy, interrupted, failed, preparationFailed
+        case used, basic, off, verbatim, lowMemory, unavailable, busy, interrupted, failed
     }
     let outcome: Outcome
-    var engine: DictationEngine? = nil
+    let engine: DictationEngine
 }
 
 nonisolated enum KeyboardCleanupBudget {

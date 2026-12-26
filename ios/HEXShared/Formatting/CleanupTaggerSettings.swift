@@ -2,25 +2,13 @@ import Foundation
 
 /// Settings › Dictation › Clean up what I say, stored in the shared App Group.
 ///
-/// On by default: in the app (`HEXMobile`), English dictations run through the on-device
-/// schema-3 `CleanupTaggerV3.1` model and pure safety kernel; in both the app and the keyboard
-/// extension (`HEXKeyboard`), Spanish, German, and Norwegian run deterministic `SpokenCleanupRules`
-/// without a model. The full English model in the keyboard is a separate opt-in.
+/// On by default in the app and keyboard. English uses the full cleanup model
+/// when available. Spanish, German and Norwegian use SpokenCleanupRules.
 nonisolated struct CleanupTaggerSettings: Sendable {
     static let enabledKey = "experiments.cleanupTagger"
     static let cellularKey = "experiments.cleanupTagger.cellular"
 
-    private static let keyboardKey = "experiments.cleanupTagger.inKeyboard"
     private static let reportKey = "experiments.cleanupTagger.keyboardReport"
-
-    var inKeyboard: Bool {
-        get { resolvedDefaults?.bool(forKey: Self.keyboardKey) ?? false }
-        nonmutating set {
-            resolvedDefaults?.set(newValue, forKey: Self.keyboardKey)
-            keyboardReport = nil
-            keyboardGuard.forget()
-        }
-    }
 
     var keyboardGuard: ParakeetLoadGuard {
         ParakeetLoadGuard(model: "keyboardCleanupV3", defaults: resolvedDefaults ?? .standard)
@@ -59,7 +47,10 @@ nonisolated struct CleanupTaggerSettings: Sendable {
 
     var isEnabled: Bool {
         get { resolvedDefaults?.object(forKey: Self.enabledKey) as? Bool ?? true }
-        nonmutating set { resolvedDefaults?.set(newValue, forKey: Self.enabledKey) }
+        nonmutating set {
+            resolvedDefaults?.set(newValue, forKey: Self.enabledKey)
+            if !newValue { keyboardGuard.forget() }
+        }
     }
 
     /// Whether the cleanup model may download on cellular. Off until Settings › Dictation ›

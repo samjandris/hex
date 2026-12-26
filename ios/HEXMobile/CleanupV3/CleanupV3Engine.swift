@@ -134,18 +134,18 @@ nonisolated final class CleanupV3Engine: CleanupV3Cleaning, @unchecked Sendable 
     private func warmInstalled() {
         queue.async {
             _ = try? self.loadedOnQueue()
-            if self.usesDefaultDirectory && CleanupTaggerSettings().inKeyboard {
+            if self.usesDefaultDirectory {
                 KeyboardCleanupPublisher.sync(from: self.directory)
             }
         }
     }
 
-    /// Also handles a model already installed before the Labs switch was turned on.
+    /// Pick up a model already installed before this app update.
     func syncKeyboardModel() {
         guard usesDefaultDirectory else { return }
         queue.async {
             let settings = CleanupTaggerSettings()
-            if settings.inKeyboard && settings.isEnabled && !self.isInstalled {
+            if settings.isEnabled && !self.isInstalled {
                 self.prepare()
             } else {
                 KeyboardCleanupPublisher.sync(from: self.directory)

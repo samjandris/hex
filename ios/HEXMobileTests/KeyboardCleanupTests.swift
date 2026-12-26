@@ -48,16 +48,15 @@ final class KeyboardCleanupTests: XCTestCase {
         XCTAssertFalse(model.isReady)
     }
 
-    func testOptInIsSharedAndInterruptedLoadsHaveTheirOwnCircuitBreaker() throws {
+    func testAppAndKeyboardShareCleanupAndResetInterruptedLoadsTogether() throws {
         let suite = "hex-cleanup-tests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let app = CleanupTaggerSettings(defaults: defaults)
         let keyboard = CleanupTaggerSettings(suiteName: suite)
-        XCTAssertFalse(keyboard.inKeyboard)
-        app.inKeyboard = true
-        XCTAssertTrue(keyboard.inKeyboard)
-        XCTAssertTrue(DictationPipeline.Preferences.current(style: .polished, cleanupTagger: keyboard).keyboardCleanup)
+        // Older Hex Lab installs may have the retired switch off.
+        defaults.set(false, forKey: "experiments.cleanupTagger.inKeyboard")
+        XCTAssertTrue(DictationPipeline.Preferences.current(style: .polished, cleanupTagger: keyboard).cleanupTagger)
         keyboard.keyboardGuard.noteLaunch()
         for _ in 0..<2 {
             keyboard.keyboardGuard.begin()
@@ -68,10 +67,12 @@ final class KeyboardCleanupTests: XCTestCase {
         keyboard.keyboardReport = .init(outcome: .interrupted, engine: .cohereNano)
         XCTAssertEqual(app.keyboardReport?.engine, .cohereNano)
         XCTAssertEqual(app.keyboardReport?.outcome, .interrupted)
-        app.inKeyboard = false
-        XCTAssertNil(keyboard.keyboardReport)
+        app.isEnabled = false
+        XCTAssertFalse(DictationPipeline.Preferences.current(style: .polished, cleanupTagger: keyboard).cleanupTagger)
         XCTAssertFalse(keyboard.keyboardGuard.lastLoadWasInterrupted)
-        XCTAssertTrue(app.isEnabled)
+        XCTAssertEqual(keyboard.keyboardReport?.outcome, .interrupted)
+        app.isEnabled = true
+        XCTAssertTrue(keyboard.isEnabled)
     }
 
     func testLowMemorySkipsModelLoading() throws {

@@ -27,7 +27,7 @@ targets:
       - HEXMobile
       - HEXShared
       - HEXActivity
-      - path: ../app/AppIcon.icon
+      - path: AppIcon.icon
         buildPhase: resources
     dependencies:
       - package: FluidAudio
@@ -214,7 +214,7 @@ targets:
       - HEXResearch
       - HEXShared
       - HEXActivity
-      - path: ../app/AppIcon.icon
+      - path: AppIcon.icon
         buildPhase: resources
     dependencies:
       - package: FluidAudio

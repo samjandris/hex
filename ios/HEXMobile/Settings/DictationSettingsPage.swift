@@ -230,9 +230,7 @@ struct DictationSettingsPage: View {
                             } else {
                                 CleanupV3Engine.shared.unload()
                             }
-                            if CleanupTaggerSettings().inKeyboard {
-                                CleanupV3Engine.shared.syncKeyboardModel()
-                            }
+                            CleanupV3Engine.shared.syncKeyboardModel()
                         }
                     )
                 )
@@ -242,7 +240,7 @@ struct DictationSettingsPage: View {
                     // cellular-only iPhone get it.
                     CleanupV3ModelStatus(download: CleanupV3Download.shared)
 
-                    Text("To use the full English model without keeping the mic warm, turn on Full cleanup in keyboard in Labs.")
+                    Text("English cleanup runs on this iPhone in both the app and the keyboard. Verbatim skips cleanup.")
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)

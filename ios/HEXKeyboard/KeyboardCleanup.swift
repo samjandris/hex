@@ -17,37 +17,49 @@ final class KeyboardCleanup {
         preferences: DictationPipeline.Preferences
     ) async -> DictationPipeline.Stages {
         let pipeline = DictationPipeline(preferences: preferences, language: transcript.language.identifier)
-        return await pipeline.run(
+        // The shared pipeline decides when to invoke the English model. If it skips the
+        // model, record this dictation's actual path rather than leaving a stale success.
+        var outcome: KeyboardCleanupReport.Outcome = preferences.style == .verbatim
+            ? .verbatim : (preferences.cleanupTagger ? .basic : .off)
+        let stages = await pipeline.run(
             transcript.text, translationSource: transcript.language.locale.language,
-            cleanupOverride: preferences.keyboardCleanup ? { text in
-                await self.clean(
+            cleanupOverride: { text in
+                let result = await self.clean(
                     text, engine: transcript.engine, style: preferences.style,
                     protectedTerms: preferences.recognitionHints
                 )
-            } : nil
+                switch result {
+                case .cleaned(let cleaned):
+                    outcome = .used
+                    return cleaned
+                case .fallback(let reason):
+                    outcome = reason
+                    return nil
+                }
+            }
         )
+        if !Task.isCancelled {
+            CleanupTaggerSettings().keyboardReport = .init(outcome: outcome, engine: transcript.engine)
+        }
+        return stages
     }
 
     private func clean(
         _ text: String, engine: DictationEngine, style: DictationStyle, protectedTerms: [String]
-    ) async -> String? {
+    ) async -> KeyboardCleanupRunner.Result {
         let settings = CleanupTaggerSettings()
-        guard settings.inKeyboard, settings.isEnabled, !Task.isCancelled else { return nil }
+        guard settings.isEnabled, !Task.isCancelled else { return .fallback(.off) }
         let parakeet = KeyboardParakeet.shared
         let cohere = KeyboardCohereNano.shared
         let protection = settings.keyboardGuard
-        func skip(_ reason: KeyboardCleanupReport.Outcome) -> String? {
-            settings.keyboardReport = .init(outcome: reason, engine: engine)
-            return nil
-        }
-        guard !isRunning, !parakeet.isBusy, !cohere.isBusy else { return skip(.busy) }
+        guard !isRunning, !parakeet.isBusy, !cohere.isBusy else { return .fallback(.busy) }
         if !notedLaunch {
             protection.noteLaunch()
             notedLaunch = true
         }
-        guard !protection.lastLoadWasInterrupted else { return skip(.interrupted) }
-        guard !runner.coolingDown else { return skip(.lowMemory) }
-        guard let model = KeyboardCleanupModel.current, model.isReady else { return skip(.unavailable) }
+        guard !protection.lastLoadWasInterrupted else { return .fallback(.interrupted) }
+        guard !runner.coolingDown else { return .fallback(.lowMemory) }
+        guard let model = KeyboardCleanupModel.current, model.isReady else { return .fallback(.unavailable) }
 
         // Keep the speech model resident when possible. Under pressure, release only an idle
         // model, wait for FluidAudio to finish releasing it, then measure the actual headroom.
@@ -67,7 +79,7 @@ final class KeyboardCleanup {
         }
         guard !runner.coolingDown, KeyboardCleanupBudget.allows(available: free), !Task.isCancelled else {
             restoreSpeech()
-            return skip(.lowMemory)
+            return .fallback(.lowMemory)
         }
 
         protection.begin()
@@ -79,13 +91,6 @@ final class KeyboardCleanup {
         }
         if case .cleaned = result { protection.end(loaded: true) } else { protection.end(loaded: false) }
         restoreSpeech()
-        guard !Task.isCancelled else { return nil }
-        switch result {
-        case .cleaned(let cleaned):
-            settings.keyboardReport = .init(outcome: .used, engine: engine)
-            return cleaned
-        case .fallback(let reason):
-            return skip(reason)
-        }
+        return result
     }
 }
