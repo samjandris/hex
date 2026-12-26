@@ -51,7 +51,7 @@ final class CleanupV3Tests: XCTestCase {
         }
     }
 
-    private static func tinyTokenizerJSON(prefixSpace: Bool = false, includePrefixTokens: Bool = true) throws -> String {
+    static func tinyTokenizerJSON(prefixSpace: Bool = false, includePrefixTokens: Bool = true) throws -> String {
         var vocab: [String: Int] = [:]
         for (id, scalar) in BpeTokenizer.byteChars.enumerated() {
             vocab[String(scalar)] = id
@@ -152,7 +152,7 @@ final class CleanupV3Tests: XCTestCase {
         let words = Array(repeating: "hello", count: 64)
         var windowRuns = 0
         var seenFirstWindowPrefix: [Int32] = []
-        let stitched = try CleanupV3Engine.scoreWords(
+        let stitched = try CleanupV3Inference.scoreWords(
             words,
             tokenizer: bpe,
             config: smallMaxConfig,
