@@ -230,16 +230,19 @@ struct DictationSettingsPage: View {
                             } else {
                                 CleanupV3Engine.shared.unload()
                             }
+                            if CleanupTaggerSettings().inKeyboard {
+                                CleanupV3Engine.shared.syncKeyboardModel()
+                            }
                         }
                     )
                 )
 
                 if cleanupOn {
                     // The model is 30 MB, so it says where its download stands and lets a
-                    // cellular-only iPhone get it; English cleanup itself runs in the app.
+                    // cellular-only iPhone get it.
                     CleanupV3ModelStatus(download: CleanupV3Download.shared)
 
-                    Text("English cleanup runs in the Hex app; in the keyboard, the smaller rules run.")
+                    Text("To use the full English model without keeping the mic warm, turn on Full cleanup in keyboard in Labs.")
                         .font(.footnote)
                         .foregroundStyle(HexTheme.textMuted)
                         .fixedSize(horizontal: false, vertical: true)

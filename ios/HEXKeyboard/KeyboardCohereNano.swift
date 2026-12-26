@@ -42,6 +42,7 @@ final class KeyboardCohereNano {
     private var lastNote = ""
 
     var isLoading: Bool { loadTask != nil }
+    var isBusy: Bool { isLoading || isTranscribing }
 
     nonisolated static func loadGuard(
         defaults: UserDefaults = KeyboardBridge.sharedDefaults ?? .standard
@@ -68,6 +69,7 @@ final class KeyboardCohereNano {
     }
 
     func warmUp(memoryWarned: Bool = false) {
+        guard !KeyboardCleanup.shared.isRunning else { return }
         let measured = KeyboardParakeet.memory()
         if measured.available > 0 {
             KeyboardParakeetSettings().recordKeyboardLimit(measured.footprint + measured.available)
@@ -217,6 +219,7 @@ final class KeyboardCohereNano {
         guard let loaded, loaded.directory == choice.installed.directory else {
             return fallback(loadTask != nil ? "still loading" : "not loaded")
         }
+        guard !KeyboardCleanup.shared.isRunning else { return fallback("cleanup running") }
         guard !isTranscribing else { return fallback("another transcription running") }
         guard audioSeconds <= Self.longestAudio else {
             return fallback("longer than \(Int(Self.longestAudio)) s")
@@ -268,7 +271,7 @@ final class KeyboardCohereNano {
             return KeyboardParakeet.Transcript(
                 text: trimmed,
                 language: SpeechLanguage(locale: Locale(identifier: choice.language), module: .speech),
-                engine: Self.engineName
+                engine: .cohereNano
             )
         } catch {
             _ = sampler.stop()
@@ -308,6 +311,12 @@ final class KeyboardCohereNano {
         } else {
             release(reason: "disabled or unavailable")
         }
+    }
+
+    func releaseForCleanup() -> Bool {
+        guard !isBusy, loaded != nil else { return false }
+        release(reason: "making room for cleanup")
+        return true
     }
 
     private func release(reason: String) {

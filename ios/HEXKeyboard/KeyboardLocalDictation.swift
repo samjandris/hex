@@ -438,6 +438,7 @@ final class KeyboardLocalDictation {
         }
         KeyboardParakeet.shared.handleMemoryWarning()
         KeyboardCohereNano.shared.handleMemoryWarning()
+        KeyboardCleanup.shared.memoryWarning()
         // Evict WebKit whenever microphone capture has already finished (including .transcribing!).
         guard !session.isHoldingAudioSession else { return }
         let current = capture
@@ -1031,11 +1032,10 @@ final class KeyboardLocalDictation {
                 KeyboardInterruptedRecording.clear(jobID: record.jobID)
             }
             do {
-                let (heard, language, _) = try await KeyboardTranscription.transcribe(
+                let transcript = try await KeyboardTranscription.transcribe(
                     record.url, hints: preferences.recognitionHints, audioSeconds: record.seconds
                 )
-                let steps = await DictationPipeline(preferences: preferences, language: language.identifier)
-                    .run(heard, translationSource: language.locale.language)
+                let steps = await KeyboardCleanup.shared.process(transcript, preferences: preferences)
                 guard !steps.formatted.isEmpty else { return }
                 Self.hold(
                     resultID: UUID().uuidString,
@@ -1168,13 +1168,10 @@ final class KeyboardLocalDictation {
             defer { Self.transcribingJobs.remove(job.id) }
             let started = Date()
             do {
-                let (heard, language, engine) = try await KeyboardTranscription.transcribe(url, hints: hints, audioSeconds: seconds)
+                let transcript = try await KeyboardTranscription.transcribe(url, hints: hints, audioSeconds: seconds)
                 // A recording left for the next keyboard stays until its text is held.
                 if !job.interrupted { try? FileManager.default.removeItem(at: url) }
-                let locale = language.identifier
-                // The app's steps (but Apple Intelligence's cleanup), snapshotted at capture start.
-                let pipeline = DictationPipeline(preferences: preferences, language: locale)
-                let steps = await pipeline.run(heard, translationSource: language.locale.language)
+                let steps = await KeyboardCleanup.shared.process(transcript, preferences: preferences)
                 let translated = steps.translated
                 let text = steps.formatted
                 KeyboardProbeLog.shared.write("transcribed in \(String(format: "%.2f", Date().timeIntervalSince(started))) s: \(text.count) chars \(KeyboardProbeLog.memory())")
@@ -1200,12 +1197,12 @@ final class KeyboardLocalDictation {
                 // Record typing logs keeps every step; nothing is kept while it is off.
                 let stages: DictationStages? = TypingLogSettings().isEnabled
                     ? DictationStages(
-                        engine: engine,
-                        locale: locale,
+                        engine: transcript.engineName,
+                        locale: transcript.language.identifier,
                         style: preferences.style.rawValue,
                         recordedMS: Int((seconds * 1000).rounded()),
                         transcribeMS: Int((Date().timeIntervalSince(started) * 1000).rounded()),
-                        raw: heard,
+                        raw: transcript.text,
                         fixed: steps.fixed,
                         spelled: preferences.vocabulary.isEmpty ? nil : steps.spelled,
                         tagged: preferences.cleanupTagger && preferences.style != .verbatim ? steps.tagged : nil,
