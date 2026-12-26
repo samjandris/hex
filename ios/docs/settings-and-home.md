@@ -7,31 +7,26 @@ and every `--snap-state` scene the app and the keyboard render.
 
 ## Settings (`ContentView`, `HEXMobile/Settings/`)
 
-Home fits one screen: the
-Hex header (with "Ready" or "Finish setup ›" on the right, swapping with the recording and warm-mic pills),
-Dictate, and four rows that each open a short page, then **iOS Settings ↗**
-(Hex's page in iOS Settings), **Run setup again** and **What's new** (see
-[What's new](#whats-new)), and last **Privacy
-policy**, **Support**, **Send feedback** (only in a build with a report key; see
-[Send feedback](#send-feedback)), **Rate Hex on the App Store** and **Hex for Mac, Windows &
-Linux** (the desktop app, at `https://anoma.ly/hex`), then **Acknowledgements**.
-After 10 completed dictations (counted silently in the App Group under
-`successful_dictation_count`), the container app invokes Apple's native StoreKit review
-prompt at most once per `CFBundleShortVersionString` on a calm Home open (never inside the
-keyboard extension, onboarding, a link handoff, or active dictation). Privacy policy (App Review
-5.1.1(i)) and Support open in Safari inside Hex (`HexLinks`, base URL
-`https://anoma.ly/hex`). Each row has a one-line description at most. While Home or its
+Hex Lab keeps **Dictate**, the transcript and setup status on Home. A
+read-only card names the speech engine and cleanup available to the keyboard.
+The line below uses the last completed local keyboard dictation. If another
+engine or basic formatting ran, the line says so. The report contains only
+the engine and cleanup outcome. Opening Home changes no settings.
+
+**Advanced** opens the original settings pages, iOS Settings, setup,
+What's new, privacy policy, support and acknowledgements. Style, vocabulary
+and word replacements remain in **Advanced › Dictation**. Keyboard links
+open their original destinations directly.
+
+While Home or its
 setup sheet shows (and Hex is active), Home reads the setup state once a second
 (`KeyboardSetupMonitor.refresh`), as well as when Hex comes to the foreground and when the
 keyboard reports Full Access, so a change made with Hex still in front (the keyboard's Allow
 Paste flag in one of Hex's own fields, a keyboard added from Settings beside Hex in iPad
-Split View) shows within a second; on a Settings page it doesn't run. Home's speech model
-card opens Settings › Dictation at Speech model in keyboard; the page opened from Home's
-list starts at the top.
+Split View) shows within a second. On a Settings page the check stops.
 
-In a wide window (a regular width: the iPhone Duo unfolded, an iPad) Home is two columns
-from the top: the header, Dictate, its transcript and model cards on the left; the four pages
-and every link below them on the right. The Settings pages keep one column, 680 pt wide,
+In a wide window Home puts dictation on the left and the keyboard status
+on the right. The Settings pages keep one column, 680 pt wide,
 each page's title lined up with its cards' leading edge. An iPhone (compact width) keeps its
 500 pt column everywhere. The pages, one file each in `HEXMobile/Settings/`
 (`DictationSettingsPage`, `KeyboardSettingsPage`, `PrivacySettingsPage`,
@@ -99,9 +94,7 @@ each page's title lined up with its cards' leading edge. An iPhone (compact widt
 Simulator scenes: `--snap-state settings-home` (ready), `settings-whats-new` (Home with What's new open), `setup` (keyboard
 added, Full Access not confirmed yet), `setup-sheet`, `setup-sheet-microphone`
 (before iOS has asked for the microphone), and
-`settings-<dictation|keyboard|privacy|experiments>[-on][-end]`, and
-`model-card-<waiting|downloading|ready>` (Home's speech model card, with English
-dictation and no keyboard limit, so nothing downloads),
+`settings-<advanced|dictation|keyboard|privacy|experiments>[-on][-end]`, and
 `settings-dictation-model-<english|multilingual>-<waiting|downloading|ready>` (Settings ›
 Dictation › Model with that model picked and its download in that state; waiting wants
 `--simulate-cellular`, which makes Hex read the connection as off Wi-Fi). Each settings scene writes
@@ -121,7 +114,7 @@ look.
 
 A sheet over Home, at full height with a grab bar: "What's new in Hex", then the release's
 items one under another, each a picture from the real app over a name and one sentence, and
-**Continue** kept at the bottom. Continue or swiping the sheet down closes it. Home's
+**Continue** kept at the bottom. Continue or swiping the sheet down closes it. The Advanced page's
 **What's new** row (under Run setup again) opens the same sheet any time.
 
 When it shows by itself (`WhatsNew`, `WhatsNewMoment`):
@@ -160,6 +153,8 @@ wide on an iPhone 18 Pro), with a `zh-Hans` variant where the picture shows Hex'
 | `feedback` (and `zh-Hans`) | Home › Send feedback with Idea picked (a message typed in English) | 1206x780+0+250 |
 
 ## Send feedback (`HEXMobile/Feedback/`)
+
+Hex Lab disables the upstream reporter. This section describes the store build.
 
 A form that sends one report to Bellhop, Anomaly's feedback inbox
 (`POST https://api.blhp.app/v1/feedback`, https://blhp.app/docs/feedback), from Home's
