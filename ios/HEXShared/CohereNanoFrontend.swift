@@ -46,6 +46,38 @@ nonisolated enum CohereNanoFrontend {
         }
     }
 
+    /// KeyboardPCMFile writes seekable 16 kHz mono WAV. Read one encoder window plus
+    /// one lookahead sample so an exact 35 s recording stays intact. For longer files,
+    /// reuse the app's quiet-point split and continue at the first unconsumed frame.
+    static func transcribeKeyboardRecording(_ url: URL, recognize: ([Float]) throws -> String) throws -> String {
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let format = file.processingFormat
+        guard format.sampleRate == sampleRate, format.channelCount == 1 else {
+            // Recordings recovered from older versions may still need resampling.
+            return try recognize(loadAudio16kMono(from: url))
+        }
+        let capacity = AVAudioFrameCount(maxChunkSamples + 1)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
+              let channel = buffer.floatChannelData?[0] else { throw CohereNanoRuntimeError.invalidAudio }
+        var parts: [String] = []
+        while file.framePosition < file.length {
+            try Task.checkCancellation()
+            let start = file.framePosition
+            let frames = min(AVAudioFramePosition(capacity), file.length - start)
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(frames))
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { throw CohereNanoRuntimeError.invalidAudio }
+            var samples = Array(UnsafeBufferPointer(start: channel, count: count))
+            if count > maxChunkSamples {
+                let consumed = splitChunks(samples)[0].count
+                samples.removeLast(count - consumed)
+                file.framePosition = start + AVAudioFramePosition(consumed)
+            }
+            parts.append(try recognize(samples))
+        }
+        return joinTranscripts(parts)
+    }
+
     static func isSilent(_ samples: ArraySlice<Float>, rmsThreshold: Float = silenceRMSThreshold) -> Bool {
         guard samples.count >= hopLength else { return true }
         var rms: Float = 0
