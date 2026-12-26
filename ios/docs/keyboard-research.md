@@ -1,6 +1,6 @@
 # Internal keyboard research
 
-`HEXMobileResearch` is a separate iPhone app (`anomaly.hex.mobile.research`) with
+`HEXMobileResearch` is a separate iPhone app (`com.samjandris.hex.mobile.research`) with
 the real keyboard extension, built from the same `HEXKeyboard` and `HEXShared`
 sources under the separate `HEXKeyboardResearch` bundle ID. It shares the existing
 App Group for keyboard settings. Both research targets use `ResearchTypingLogs/`;
