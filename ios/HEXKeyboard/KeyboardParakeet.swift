@@ -615,6 +615,7 @@ enum KeyboardTranscription {
             noteLanguage(cohere.language)
             return cohere
         }
+        try Task.checkCancellation()
         if let parakeet = await KeyboardParakeet.shared.transcribe(url, audioSeconds: audioSeconds) {
             noteLanguage(parakeet.language)
             return parakeet
