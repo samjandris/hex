@@ -296,6 +296,13 @@ nonisolated enum KeyboardParakeetBudget {
         return footprint + available >= requiredLimit && available >= loadHeadroom
     }
 
+    /// Cohere reads and decodes one bounded window at a time, independently of Parakeet's duration cap.
+    static func allowsCohereWindow(footprint: Int, available: Int) -> Bool {
+        guard available > 0 else { return true }
+        let seconds = Double(CohereNanoFrontend.maxChunkSamples + 1) / CohereNanoFrontend.sampleRate
+        return footprint + available >= requiredLimit && available >= transcribeHeadroom(audioSeconds: seconds)
+    }
+
     /// Whether Parakeet may transcribe `audioSeconds` of audio now: no longer than `longestAudio`,
     /// and (where iOS sets a limit) the room it needs left.
     static func allowsTranscription(footprint: Int, available: Int, audioSeconds: Double) -> Bool {
