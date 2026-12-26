@@ -1,4 +1,3 @@
-import StoreKit
 import SwiftUI
 import UIKit
 
@@ -35,7 +34,6 @@ struct ContentView: View {
     }
 
     @Environment(\.openURL) private var openURL
-    @Environment(\.requestReview) private var requestReview
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -51,8 +49,6 @@ struct ContentView: View {
     @State private var keyboardSpeech = KeyboardSpeechPreparation()
     @State private var onboardingPage = OnboardingProgress.launchPage
     @State private var settingsPath = SettingsSnapshotFixture.initialPath
-    /// Settings › Dictation opened from the speech model card: it starts at that card's row.
-    @State private var dictationOpensAtSpeechModel = false
     @State private var showAcknowledgements = false
     /// What's new, open over Home: once after an update (WhatsNew), or from its row.
     @State private var whatsNew: WhatsNewRelease?
@@ -179,7 +175,7 @@ struct ContentView: View {
     private var standaloneView: some View {
         NavigationStack(path: $settingsPath) {
             homeView
-                .navigationTitle("Hex")
+                .navigationTitle("Hex Lab")
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: SettingsPage.self) { page in
                     settingsPage(page)
@@ -208,21 +204,6 @@ struct ContentView: View {
             guard !Task.isCancelled, let release = WhatsNew.shows(WhatsNew.dueAtLaunch, at: whatsNewMoment) else { return }
             showWhatsNew(release)
         }
-        // Gently invoke Apple's native StoreKit review sheet only in the container app,
-        // after setup is complete and >= 10 successful dictations, yielding to What's new.
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            try? await Task.sleep(for: .milliseconds(1500))
-            guard !Task.isCancelled else { return }
-            let version = ReviewPrompt.currentAppVersion
-            guard ReviewPrompt.shouldPrompt(
-                dictationCount: dictation.keyboardBridge.successfulDictationCount,
-                currentVersion: version,
-                at: reviewPromptMoment
-            ) else { return }
-            ReviewPrompt.recordPrompted(version: version)
-            requestReview()
-        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 setupMonitor.refresh()
@@ -236,9 +217,6 @@ struct ContentView: View {
                 setupMonitor.refresh()
                 try? await Task.sleep(for: .seconds(1))
             }
-        }
-        .onChange(of: settingsPath) { _, path in
-            if path.isEmpty { dictationOpensAtSpeechModel = false }
         }
     }
 
@@ -255,20 +233,6 @@ struct ContentView: View {
         )
     }
 
-    private var reviewPromptMoment: ReviewPromptMoment {
-        let busy: Set<AppStageMode> = [.recording, .transcribing, .preparing, .permission]
-        return ReviewPromptMoment(
-            openedByLink: WhatsNew.openedByLink,
-            setupComplete: onboardingPage == nil && setupStepsLeft == 0,
-            setupSheet: showSetup,
-            settingsPage: !settingsPath.isEmpty,
-            presenting: whatsNew != nil || showAcknowledgements || WhatsNew.somethingIsPresented,
-            dictationBusy: busy.contains(appStageMode),
-            active: scenePhase == .active,
-            isSnapshot: OnboardingFixture.isSnapshot && !ReviewPrompt.snapshotShows
-        )
-    }
-
     /// Marked seen as it shows, from the launch or the row.
     private func showWhatsNew(_ release: WhatsNewRelease) {
         WhatsNew.shownThisLaunch = true
@@ -280,8 +244,7 @@ struct ContentView: View {
         scenePhase == .active && (settingsPath.isEmpty || showSetup)
     }
 
-    /// Fits one screen: the header (with its status), Dictate, and the four pages. A wide
-    /// window puts dictation on the left and the pages on the right.
+    /// In a wide window the keyboard status sits beside dictation.
     private var homeView: some View {
         ScrollView {
             Group {
@@ -289,13 +252,13 @@ struct ContentView: View {
                     HStack(alignment: .top, spacing: HexTheme.pageMargin) {
                         homeDictationColumn
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        homeLinksColumn
+                        LabDictationCard(dictation: dictation)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 16) {
                         homeDictationColumn
-                        homeLinksColumn
+                        LabDictationCard(dictation: dictation)
                             .padding(.top, 8)
                     }
                     .frame(maxWidth: HexLayout.compactColumn)
@@ -318,7 +281,7 @@ struct ContentView: View {
     }
 
     /// Home's dictation column: the header and its status, Dictate, then the transcript,
-    /// notices and the speech model's cards.
+    /// and notices.
     private var homeDictationColumn: some View {
         VStack(alignment: .leading, spacing: 16) {
             headerRow
@@ -342,19 +305,6 @@ struct ContentView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
 
-            // Settings › Dictation › Model: Multilingual: its download or load, beside dictation.
-            MultilingualModelStatus(
-                download: dictation.multilingualDownload,
-                retry: { dictation.retryMultilingualParakeet() },
-                turnOff: { dictation.turnOffMultilingualParakeet() },
-                useMobileData: { dictation.useMobileDataForMultilingualParakeet() }
-            )
-
-            SpeechModelHomeCard(download: KeyboardParakeetDownload.shared, open: {
-                dictationOpensAtSpeechModel = true
-                settingsPath = [.dictation]
-            })
-
             if setupMonitor.needsAllowPasteSetting {
                 AllowPasteBanner(
                     openSettings: {
@@ -369,11 +319,10 @@ struct ContentView: View {
         }
     }
 
-    /// A wide window's other column: the four pages and the links below them.
-    private var homeLinksColumn: some View {
-        VStack(alignment: .leading, spacing: 16) {
+    private var advancedSettings: some View {
+        SettingsPageScaffold(title: "Advanced") {
             SettingsCard {
-                ForEach(Array(SettingsPage.allCases.enumerated()), id: \.element) { index, page in
+                ForEach(Array(SettingsPage.advancedPages.enumerated()), id: \.element) { index, page in
                     if index > 0 {
                         SettingsDivider(leading: 50)
                     }
@@ -397,6 +346,7 @@ struct ContentView: View {
                 SettingsDivider(leading: 50)
 
                 Button {
+                    settingsPath = []
                     OnboardingProgress.save(.setup)
                     onboardingPage = .setup
                 } label: {
@@ -435,29 +385,6 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
 
-                // Absent in a build without a report key (FeedbackRow).
-                FeedbackRow(screen: "Home", dictation: dictation, divider: true)
-
-                SettingsDivider(leading: 50)
-
-                Button {
-                    openURL(HexLinks.appStoreReview)
-                } label: {
-                    SettingsLinkLabel(title: String(localized: "Rate Hex on the App Store"), icon: "star", trailingIcon: "arrow.up.right")
-                }
-                .buttonStyle(.plain)
-
-                SettingsDivider(leading: 50)
-
-                // Desktop Hex, beside the App Store row, so iPhone users find the Mac,
-                // Windows and Linux app and its Meetings.
-                Button {
-                    openURL(HexLinks.site)
-                } label: {
-                    SettingsLinkLabel(title: String(localized: "Hex for Mac, Windows & Linux"), icon: "desktopcomputer", trailingIcon: "arrow.up.right")
-                }
-                .buttonStyle(.plain)
-
                 SettingsDivider(leading: 50)
 
                 Button {
@@ -476,8 +403,10 @@ struct ContentView: View {
     @ViewBuilder
     private func settingsPage(_ page: SettingsPage) -> some View {
         switch page {
+        case .advanced:
+            advancedSettings
         case .dictation:
-            DictationSettingsPage(dictation: dictation, opensAtSpeechModel: dictationOpensAtSpeechModel)
+            DictationSettingsPage(dictation: dictation)
         case .keyboard:
             KeyboardSettingsPage(
                 fullAccessOn: setupMonitor.fullAccessOn,
@@ -501,10 +430,10 @@ struct ContentView: View {
         return HStack(alignment: .center, spacing: 9) {
             HexMarkView(
                 size: headerMarkSize,
-                color: showRecordingPill ? HexTheme.warmPearl : HexTheme.textBase
+                color: showRecordingPill ? HexTheme.warmPearl : .blue
             )
 
-            Text("Hex")
+            Text("Hex Lab")
                 .font(.title3.weight(.semibold))
                 .tracking(-0.2)
                 .foregroundStyle(HexTheme.textBase)
